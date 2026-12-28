@@ -2070,8 +2070,10 @@ class AccountSwitchDialog:
         self.serial=''
         self.pending=False
         self.busy_action=''
-        self.last_previous=None
-        self.last_target=None
+        # One bound record of the last SUCCESSFUL switch: device + bundle + the
+        # pre-switch backup path/sha + the post-switch sha. Undo is only offered
+        # while this record still matches the selected game and the files on disk.
+        self.last_switch=None
         self.last_export_dir=''
         self.events=queue.Queue()
         win=self.window=tk.Toplevel(guide.root)
@@ -2229,6 +2231,26 @@ class AccountSwitchDialog:
             self.hint.configure(fg='#0b6b55')
         self._refresh_controls()
 
+    def _undo_record_usable(self):
+        """True only while the bound switch record still matches the selection and disk."""
+        rec=self.last_switch
+        if not rec or not rec.get('previous',{}).get('present'):
+            return False
+        prev=rec['previous']
+        try:
+            if not Path(prev.get('path','')).is_file():
+                return False
+            if device.account_digest(Path(prev['path']).read_bytes())!=prev.get('sha256'):
+                return False
+        except Exception:
+            return False
+        row=self._selected_row()
+        if row is None:
+            return False
+        if rec.get('device')!=self.serial or rec.get('bundle')!=row.get('CFBundleIdentifier'):
+            return False
+        return True
+
     def _refresh_controls(self):
         try:
             busy=self.pending
@@ -2239,9 +2261,7 @@ class AccountSwitchDialog:
             state='normal' if ready else 'disabled'
             self.export_btn.configure(state=state)
             self.import_btn.configure(state=state)
-            prev=self.last_previous
-            undo_ok=bool(not busy and self._allow() and prev and prev.get('present')
-                         and Path(prev.get('path','')).is_file())
+            undo_ok=bool(not busy and self._allow() and self._undo_record_usable())
             self.undo_btn.configure(state='normal' if undo_ok else 'disabled')
             self.folder_btn.configure(state='disabled' if busy else 'normal')
             self.bridge_btn.configure(state='disabled' if busy else 'normal')
@@ -2419,20 +2439,32 @@ class AccountSwitchDialog:
         if not messagebox.askyesno('确认切换账号','\n'.join(lines),default=messagebox.NO,parent=self.window):return
         self._run_import(self.serial,row['CFBundleIdentifier'],parsed['content'],Path(file).name,undo=False)
 
-    def _run_import(self,serial,bundle,content,note,undo=False):
+    def _run_import(self,serial,bundle,content,note,undo=False,expect_current_sha=None,expect_content_sha=None):
         def work():
             context=self._context(serial)
             async def task():
-                return await asyncio.wait_for(device.import_account_backup(context,serial,bundle,content,note=note),timeout=30)
+                return await asyncio.wait_for(
+                    device.import_account_backup(context,serial,bundle,content,note=note,
+                        expect_current_sha=expect_current_sha,expect_content_sha=expect_content_sha),
+                    timeout=45)
             return asyncio.run(task())
         title=('正在把切换前的账号导回手机，请保持解锁和连接…' if undo
                else '正在备份当前账号并写入所选备份，请保持解锁和连接…')
-        self.last_target=(serial,bundle)
         self._start('undo' if undo else 'import',title,work)
 
     def _import_done(self,result,undo=False):
         previous=result.get('previous') or {}
-        self.last_previous=previous
+        # Bind device + bundle + backup path + digests into one success record so a
+        # later failure on another game can never borrow this undo target.
+        self.last_switch={
+            'device':result.get('serial') or self.serial,
+            'bundle':result.get('bundle') or '',
+            'previous':{'present':bool(previous.get('present')),
+                        'path':str(previous.get('path','')),
+                        'sha256':str(previous.get('sha256',''))},
+            'new_sha256':str(result.get('sha256','')),
+            'changed_at':str(result.get('changed_at','')),
+        }
         if undo:
             title='已导回切换前的账号！请打开游戏核对角色。'
             if previous.get('present'):
@@ -2454,24 +2486,41 @@ class AccountSwitchDialog:
 
     def undo(self):
         if self.pending:return
-        prev=self.last_previous
-        if not (prev and prev.get('present') and Path(prev.get('path','')).is_file()):
-            messagebox.showinfo('没有可导回的账号','当前没有可导回的切换前账号备份。可以重新导入之前的导出文件来换回。',parent=self.window)
+        rec=self.last_switch
+        if not self._undo_record_usable():
+            messagebox.showinfo('没有可导回的账号',
+                '当前没有可导回的切换前账号备份，或所选游戏与刚才切换的游戏不一致。\n'
+                '如果需要换回，请在上方列表选中刚才切换的那一份游戏，或重新导入之前的导出文件。',
+                parent=self.window)
             return
         if not self._allow():
             self._set_message('请先等待主窗口当前步骤结束，再导回账号。','warn');return
+        prev=rec['previous']
         try:
             content=Path(prev['path']).read_bytes()
         except OSError:
             messagebox.showerror('无法读取切换前备份','切换前的账号备份文件读取失败，请重新导入之前导出的备份文件。',parent=self.window)
             return
+        if device.account_digest(content)!=prev.get('sha256'):
+            messagebox.showerror('备份文件已变化',
+                '切换前的备份文件内容与切换记录不一致，已停止。\n请用「选择备份并切换账号…」重新导入确认过的备份。',
+                parent=self.window)
+            return
+        serial=rec['device'];bundle=rec['bundle']
+        target_label=(bundle or '未知游戏')
+        row=self._selected_row() or {}
+        if row.get('CFBundleIdentifier'):
+            target_label=str(row.get('CFBundleDisplayName') or row.get('CFBundleIdentifier'))+'（'+str(bundle)+'）'
         if not messagebox.askyesno('导回切换前的账号',
-            '将把切换前的账号重新写入手机，并覆盖当前账号。\n\n请先在手机上从多任务界面划掉游戏，并保持解锁、连接稳定。\n\n确认导回吗？',
+            '将把切换前的账号重新写入手机，并覆盖当前账号。\n\n'
+            '目标游戏：'+target_label+'\n'
+            '目标设备：'+str(serial)[:12]+'…\n\n'
+            '请先在手机上从多任务界面划掉游戏，并保持解锁、连接稳定。\n\n'
+            '确认导回吗？',
             default=messagebox.NO,parent=self.window):return
-        serial,bundle=self.last_target or (self.serial,(self._selected_row() or {}).get('CFBundleIdentifier',''))
-        if not serial or not bundle:
-            self._set_message('找不到刚才切换的设备或游戏，请重新检测后再试。','warn');return
-        self._run_import(serial,bundle,content,'撤销切换',undo=True)
+        self._run_import(serial,bundle,content,'撤销切换',undo=True,
+                         expect_current_sha=rec.get('new_sha256'),
+                         expect_content_sha=prev.get('sha256'))
 
     def _poll(self):
         self._poll_armed=False

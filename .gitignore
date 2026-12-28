@@ -38,7 +38,11 @@ runtime-verified/
 tools/
 private-backups/
 backups/
+updates/
 *.json
+*.json.part
+*.crows-account
+*.crows-account.part
 !ios/manifest.json
 !ios/platform-files.json
 !ios/iLoader-PROVENANCE.json

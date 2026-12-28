@@ -445,11 +445,24 @@ class UpdateTests(unittest.TestCase):
                     raise OSError('synthetic replace failure')
                 return await original(source, target)
             app.rename = failing
-            with self.assertRaisesRegex(core.SetupError, '原账号已保留'):
+            with self.assertRaises(core.SetupError) as caught:
                 asyncio.run(device.apply_account_switch(context, 'A', core.GAME_PREFIX, app, new))
+            # the report must describe the real device state after the restore,
+            # not the old blanket "原账号已保留，未完成切换" reassurance
+            message = str(caught.exception)
+            self.assertIn('手机上现在有账号文件', message)
+            self.assertIn('已把切换前的账号恢复回手机', message)
+            self.assertNotIn('未完成切换', message)
             self.assertEqual(app.files['/Documents/smc_login.json'], old)
-            self.assertFalse([name for name in app.files if '.import-' in name or '.crows-old-' in name])
-            self.assertFalse(context.journal.exists())
+            # the staging copy of the new account is kept so the write can be retried
+            staging = [name for name in app.files if '.import-' in name]
+            self.assertEqual(len(staging), 1)
+            self.assertEqual(app.files[staging[0]], new)
+            self.assertFalse([name for name in app.files if '.crows-old-' in name])
+            # a phase trace is kept so the interrupted switch can be inspected later
+            self.assertTrue(context.journal.exists())
+            trace = json.loads(context.journal.read_text(encoding='utf-8'))
+            self.assertEqual(trace['account_switch_phase']['phase'], 'failed')
             # the safety backup of the old account is still present
             backups = list(private.glob('*-before-switch-*/smc_login.json'))
             self.assertEqual(len(backups), 1)
@@ -631,6 +644,336 @@ class UpdateChannelTests(unittest.TestCase):
             root.destroy()
 
 
+class AccountSwitchSecurityTests(unittest.TestCase):
+    """Account switching must stay bound to one target, atomic, recoverable and honest."""
+
+    OLD = b'{"username":"old-account","token":"old-token","udid":"0000"}'
+    NEW = b'{"username":"new-account","token":"new-token","udid":"0000"}'
+
+    def _context(self, folder):
+        root = Path(folder)
+        context = core.Context(root / 'payload', manifest={})
+        context.backup_directory = root / 'private'
+        context.journal = root / 'private' / 'sessions' / 'device.json'
+        context.journal.parent.mkdir(parents=True, exist_ok=True)
+        return context
+
+    # ---- item 1: undo stays bound to the game that was actually switched ----
+    def test_undo_never_crosses_games(self):
+        """A switched successfully, B failed before writing: undo must not touch B."""
+        from tests import FakeAfc
+        import guided
+        with tempfile.TemporaryDirectory() as folder:
+            temp = Path(folder)
+            root = tk.Tk()
+            try:
+                root.geometry('1000x680+20+20')
+                app = guided.Guide(root, auto_probe=False, show_first_run=False, auto_update=False)
+                app.private = temp
+                dialog = guided.AccountSwitchDialog(app, auto_scan=False)
+                dialog.window.attributes('-alpha', 0.0)
+                game_a = core.GAME_PREFIX + '.A'
+                game_b = core.GAME_PREFIX + '.B'
+                rows = [sample(CFBundleIdentifier=game_a, CFBundleDisplayName='游戏A'),
+                        sample(CFBundleIdentifier=game_b, CFBundleDisplayName='游戏B')]
+                container_a = FakeAfc(); container_a.files['/Documents/smc_login.json'] = self.OLD
+                container_b = FakeAfc(); container_b.files['/Documents/smc_login.json'] = self.OLD
+                calls = []
+
+                def pump(ms):
+                    end = time.time() + ms / 1000.0
+                    while time.time() < end:
+                        root.update(); time.sleep(0.004)
+
+                def wait_idle(timeout=4.0):
+                    end = time.time() + timeout
+                    while time.time() < end and dialog.pending:
+                        root.update(); time.sleep(0.005)
+                    pump(60)
+                    return not dialog.pending
+
+                async def fake_scan():
+                    return 'A' * 40, [dict(r) for r in rows]
+                with patch.object(onboarding, 'scan_games', new=fake_scan):
+                    dialog.scan(); wait_idle()
+                # --- game A: switch succeeds for real (real buttons) ---
+                dialog.choice.current(0); dialog._selection()
+                imported_a = temp / 'a-account.json'; imported_a.write_bytes(self.NEW)
+                async def fake_import_a(context, serial, bundle, content, note='',
+                                        expect_current_sha=None, expect_content_sha=None):
+                    calls.append(('A', bundle))
+                    container_a.files['/Documents/smc_login.json'] = content
+                    prev = temp / 'a-prev.json'; prev.write_bytes(self.OLD)
+                    return {'serial': serial, 'bundle': bundle,
+                            'previous': {'present': True, 'path': str(prev),
+                                         'sha256': device.account_digest(self.OLD)},
+                            'backup_path': str(prev), 'sha256': device.account_digest(content),
+                            'note': note, 'changed_at': '2026-12-28 13:00:00'}
+                with patch.object(device, 'import_account_backup', new=fake_import_a), \
+                     patch.object(guided.filedialog, 'askopenfilename', return_value=str(imported_a)), \
+                     patch.object(guided.messagebox, 'askyesno', return_value=True):
+                    dialog.import_backup(); self.assertTrue(wait_idle())
+                self.assertEqual(dialog.last_switch.get('bundle'), game_a)
+                # --- game B: import fails before any write ---
+                dialog.choice.current(1); dialog._selection()
+                imported_b = temp / 'b-account.json'; imported_b.write_bytes(self.NEW)
+                async def fake_import_b(context, serial, bundle, content, note='',
+                                        expect_current_sha=None, expect_content_sha=None):
+                    calls.append(('B', bundle))
+                    raise core.SetupError('B 写入前失败')
+                with patch.object(device, 'import_account_backup', new=fake_import_b), \
+                     patch.object(guided.filedialog, 'askopenfilename', return_value=str(imported_b)), \
+                     patch.object(guided.messagebox, 'askyesno', return_value=True):
+                    dialog.import_backup(); self.assertTrue(wait_idle())
+                # B failed, so the bound record must STILL be game A's
+                self.assertEqual(dialog.last_switch.get('bundle'), game_a)
+                # selecting B must disable undo (record does not match the selection)
+                dialog.choice.current(1); dialog._selection()
+                self.assertTrue(dialog.undo_btn.instate(['disabled']),
+                                'undo must be disabled when the selection is not the switched game')
+                # selecting A re-enables undo and pressing it must target A only
+                dialog.choice.current(0); dialog._selection()
+                self.assertFalse(dialog.undo_btn.instate(['disabled']))
+                before_b = container_b.files['/Documents/smc_login.json']
+                undone = []
+                async def fake_import_undo(context, serial, bundle, content, note='',
+                                           expect_current_sha=None, expect_content_sha=None):
+                    undone.append((bundle, content, expect_current_sha, expect_content_sha))
+                    container_a.files['/Documents/smc_login.json'] = content
+                    return {'serial': serial, 'bundle': bundle,
+                            'previous': {'present': False, 'path': '', 'sha256': ''},
+                            'backup_path': '', 'sha256': device.account_digest(content),
+                            'note': note, 'changed_at': '2026-12-28 13:05:00'}
+                with patch.object(device, 'import_account_backup', new=fake_import_undo), \
+                     patch.object(guided.messagebox, 'askyesno', return_value=True) as conf:
+                    dialog.undo(); self.assertTrue(wait_idle())
+                self.assertEqual(len(undone), 1)
+                self.assertEqual(undone[0][0], game_a, 'undo must be sent to the recorded game, not B')
+                self.assertEqual(undone[0][1], self.OLD)
+                self.assertEqual(container_b.files['/Documents/smc_login.json'], before_b,
+                                 'game B account must never be touched')
+                dialog.close(); pump(60)
+            finally:
+                try: root.destroy()
+                except Exception: pass
+
+    # ---- item 2: phase record, pre-replace re-check, honest failure reports ----
+    def test_switch_records_phases_and_rechecks_before_replace(self):
+        from tests import FakeAfc
+        with tempfile.TemporaryDirectory() as folder:
+            context = self._context(folder)
+            app = FakeAfc(); app.files['/Documents/smc_login.json'] = self.OLD
+            phases = []
+            original_save = context.save
+            def spy(**kw):
+                if 'account_switch_phase' in kw:
+                    phases.append(kw['account_switch_phase'].get('phase'))
+                return original_save(**kw)
+            context.save = spy
+            row = asyncio.run(device.apply_account_switch(
+                context, 'A', core.GAME_PREFIX, app, self.NEW, note='x'))
+            self.assertEqual(app.files['/Documents/smc_login.json'], self.NEW)
+            for expected in ('verify-target', 'read-old', 'backup-old', 'write-temp',
+                             'verify-temp', 'replace', 'verify-new', 'record'):
+                self.assertIn(expected, phases)
+            self.assertEqual(phases[-1], 'done')
+            self.assertEqual(Path(row['previous']['path']).read_bytes(), self.OLD)
+
+    def test_switch_aborts_when_current_account_changed(self):
+        from tests import FakeAfc
+        with tempfile.TemporaryDirectory() as folder:
+            context = self._context(folder)
+            app = FakeAfc(); app.files['/Documents/smc_login.json'] = self.OLD
+            with self.assertRaisesRegex(core.SetupError, '与切换记录不一致'):
+                asyncio.run(device.apply_account_switch(
+                    context, 'A', core.GAME_PREFIX, app, self.NEW,
+                    expect_current_sha='0' * 64, expect_content_sha=device.account_digest(self.NEW)))
+            self.assertEqual(app.files['/Documents/smc_login.json'], self.OLD)
+            self.assertFalse([n for n in app.files if '.import-' in n])
+
+    def test_switch_aborts_when_backup_content_changed(self):
+        from tests import FakeAfc
+        with tempfile.TemporaryDirectory() as folder:
+            context = self._context(folder)
+            app = FakeAfc(); app.files['/Documents/smc_login.json'] = self.OLD
+            with self.assertRaisesRegex(core.SetupError, '备份文件与切换记录里的摘要不一致'):
+                asyncio.run(device.apply_account_switch(
+                    context, 'A', core.GAME_PREFIX, app, self.NEW,
+                    expect_current_sha=device.account_digest(self.OLD),
+                    expect_content_sha='1' * 64))
+            self.assertEqual(app.files['/Documents/smc_login.json'], self.OLD)
+
+    def test_replace_failure_restores_and_reports_real_state(self):
+        from tests import FakeAfc
+        with tempfile.TemporaryDirectory() as folder:
+            context = self._context(folder)
+            app = FakeAfc(); app.files['/Documents/smc_login.json'] = self.OLD
+            original = app.rename
+            async def failing(source, target):
+                if target == '/Documents/smc_login.json' and '.import-' in source:
+                    raise OSError('synthetic replace failure')
+                return await original(source, target)
+            app.rename = failing
+            with self.assertRaisesRegex(core.SetupError, '手机上现在有账号文件') as caught:
+                asyncio.run(device.apply_account_switch(context, 'A', core.GAME_PREFIX, app, self.NEW))
+            # the message must state the real outcome, never a blanket "not overwritten"
+            self.assertNotIn('未完成切换', str(caught.exception))
+            self.assertEqual(app.files['/Documents/smc_login.json'], self.OLD)
+            self.assertEqual(Path(context.save.__self__.journal) is not None, True)
+
+    def test_replace_and_restore_both_fail_reports_honestly(self):
+        from tests import FakeAfc
+        with tempfile.TemporaryDirectory() as folder:
+            context = self._context(folder)
+            app = FakeAfc(); app.files['/Documents/smc_login.json'] = self.OLD
+            original = app.rename
+            async def failing(source, target):
+                if '.import-' in source or '.crows-old-' in source:
+                    raise OSError('synthetic swap failure')
+                return await original(source, target)
+            app.rename = failing
+            with self.assertRaises(core.SetupError) as caught:
+                asyncio.run(device.apply_account_switch(context, 'A', core.GAME_PREFIX, app, self.NEW))
+            message = str(caught.exception)
+            self.assertIn('未能自动恢复', message)
+            self.assertNotIn('原账号已保留，未完成切换', message)
+
+    def test_local_record_save_failure_reports_switched(self):
+        from tests import FakeAfc
+        with tempfile.TemporaryDirectory() as folder:
+            context = self._context(folder)
+            app = FakeAfc(); app.files['/Documents/smc_login.json'] = self.OLD
+            calls = {'n': 0}
+            original_save = context.save
+            def failing_save(**kw):
+                if 'account_baselines' in kw:
+                    calls['n'] += 1
+                    raise OSError('journal disk full')
+                return original_save(**kw)
+            context.save = failing_save
+            with self.assertRaisesRegex(core.SetupError, '已写入手机'):
+                asyncio.run(device.apply_account_switch(context, 'A', core.GAME_PREFIX, app, self.NEW))
+            self.assertEqual(app.files['/Documents/smc_login.json'], self.NEW,
+                             'the account is already switched and must be reported as such')
+            self.assertTrue(calls['n'] >= 1)
+
+    def test_disconnect_mid_switch_leaves_recoverable_files(self):
+        from tests import FakeAfc
+        with tempfile.TemporaryDirectory() as folder:
+            context = self._context(folder)
+            app = FakeAfc(); app.files['/Documents/smc_login.json'] = self.OLD
+            original_write = app.fwrite
+            async def dying(handle, block):
+                raise OSError('device disconnected')
+            app.fwrite = dying
+            with self.assertRaises(core.SetupError):
+                asyncio.run(device.apply_account_switch(context, 'A', core.GAME_PREFIX, app, self.NEW))
+            # nothing replaced and the local before-switch backup survives
+            self.assertEqual(app.files['/Documents/smc_login.json'], self.OLD)
+            backups = list(Path(context.backup_directory).glob('*-before-switch-*/smc_login.json'))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), self.OLD)
+
+    # ---- item 3: old phase records must not block follow-up backups ----
+    def test_old_phase_records_do_not_block_followup_backups(self):
+        from tests import FakeAfc
+        combos = []
+        for old_phase in ('preinstall_account_backup', 'pretransfer_account_backup'):
+            for new_phase in ('preinstall_account_backup', 'pretransfer_account_backup'):
+                combos.append((old_phase, new_phase))
+        for old_phase, new_phase in combos:
+            with self.subTest(old=old_phase, new=new_phase), tempfile.TemporaryDirectory() as folder:
+                context = self._context(folder)
+                app = FakeAfc(); app.files['/Documents/smc_login.json'] = self.NEW
+                # historical record from BEFORE the switch (old account)
+                key = device.account_key('A', core.GAME_PREFIX)
+                old_row = {'present': True, 'device': 'A', 'bundle': core.GAME_PREFIX,
+                           'path': str(Path(folder) / 'old.json'), 'sha256': device.account_digest(self.OLD),
+                           'changed_at': '2026-12-28 12:00:00', 'source': old_phase}
+                # current baseline is the SWITCHED account
+                new_row = {'present': True, 'device': 'A', 'bundle': core.GAME_PREFIX,
+                           'path': str(Path(folder) / 'new.json'), 'sha256': device.account_digest(self.NEW),
+                           'changed_at': '2026-12-28 12:30:00', 'source': 'account_switch'}
+                journal = {'account_baselines': {key: new_row}, old_phase: old_row}
+                context.journal.write_text(json.dumps(journal), encoding='utf-8')
+                result = asyncio.run(device.backup_account(context, 'A', core.GAME_PREFIX, app, new_phase))
+                self.assertTrue(result['present'])
+                self.assertEqual(result['sha256'], device.account_digest(self.NEW))
+
+    def test_backup_still_blocks_unconfirmed_change(self):
+        from tests import FakeAfc
+        with tempfile.TemporaryDirectory() as folder:
+            context = self._context(folder)
+            app = FakeAfc(); app.files['/Documents/smc_login.json'] = self.NEW
+            key = device.account_key('A', core.GAME_PREFIX)
+            baseline = {'present': True, 'device': 'A', 'bundle': core.GAME_PREFIX,
+                        'path': str(Path(folder) / 'base.json'), 'sha256': device.account_digest(self.OLD),
+                        'changed_at': '2026-12-28 12:00:00'}
+            context.journal.write_text(json.dumps({'account_baselines': {key: baseline}}), encoding='utf-8')
+            with self.assertRaisesRegex(core.SetupError, '摘要不同'):
+                asyncio.run(device.backup_account(context, 'A', core.GAME_PREFIX, app, 'preinstall_account_backup'))
+
+    # ---- item 4: plain JSON format and unified limits ----
+    def test_parse_rejects_unrelated_json(self):
+        for sample_bytes in (b'[1,2,3]', b'[]', b'"just-a-string"', b'123', b'true', b'null', b'{}'):
+            with self.subTest(sample=sample_bytes), self.assertRaises(core.SetupError):
+                device.parse_account_backup(sample_bytes)
+        good = b'{"username":"player-a","token":"t","udid":"u"}'
+        self.assertEqual(device.parse_account_backup(good)['content'], good)
+
+    def test_size_limits_are_unified(self):
+        self.assertEqual(device.ACCOUNT_BACKUP_FILE_LIMIT, device.ACCOUNT_BACKUP_MAX_BYTES)
+        self.assertEqual(device.ACCOUNT_BACKUP_MAX_BYTES, 1024 ** 2)
+        over = b'{"a":"' + b'x' * (device.ACCOUNT_BACKUP_MAX_BYTES) + b'"}'
+        with self.assertRaises(core.SetupError):
+            device.parse_account_backup(over)
+
+    def test_export_temp_file_is_cleaned_up(self):
+        import guided
+        with tempfile.TemporaryDirectory() as folder:
+            temp = Path(folder)
+            root = tk.Tk()
+            try:
+                app = guided.Guide(root, auto_probe=False, show_first_run=False, auto_update=False)
+                app.private = temp
+                dialog = guided.AccountSwitchDialog(app, auto_scan=False)
+                dialog.window.attributes('-alpha', 0.0)
+                game = core.GAME_PREFIX + '.TEAM'
+                rows = [sample(CFBundleIdentifier=game, CFBundleDisplayName='乌鸦服')]
+                async def fake_scan():
+                    return 'A' * 40, [dict(r) for r in rows]
+                def pump(ms):
+                    end = time.time() + ms / 1000.0
+                    while time.time() < end:
+                        root.update(); time.sleep(0.004)
+                def wait_idle(timeout=4.0):
+                    end = time.time() + timeout
+                    while time.time() < end and dialog.pending:
+                        root.update(); time.sleep(0.005)
+                    pump(60)
+                    return not dialog.pending
+                with patch.object(onboarding, 'scan_games', new=fake_scan):
+                    dialog.scan(); wait_idle()
+                dialog.choice.current(0); dialog._selection()
+                target = temp / 'out.json'
+                async def fake_export(context, serial, bundle, note=''):
+                    return {'content': self.OLD, 'size': len(self.OLD),
+                            'sha256': device.account_digest(self.OLD),
+                            'backup': device.build_account_backup(self.OLD),
+                            'serial': serial, 'bundle': bundle}
+                with patch.object(device, 'export_account_backup', new=fake_export), \
+                     patch.object(guided.filedialog, 'asksaveasfilename', return_value=str(target)):
+                    dialog.export(); self.assertTrue(wait_idle())
+                self.assertTrue(target.is_file())
+                self.assertFalse(target.with_suffix('.json.part').exists(),
+                                 'the .part staging file must be removed')
+                self.assertFalse(list(temp.glob('*.part')))
+                dialog.close(); pump(60)
+            finally:
+                try: root.destroy()
+                except Exception: pass
+
+
 def check_layout():
     """Inspect Tk's own widget rectangles and callbacks. No USB operations, installs or browser."""
     root=tk.Tk()
@@ -796,8 +1139,9 @@ def check_account():
         imported=temp/'另一个账号.json'
         imported.write_bytes(new_content)
         import_calls=[]
-        async def fake_import(context,serial,bundle,content,note=''):
-            import_calls.append((serial,bundle,content,note))
+        async def fake_import(context,serial,bundle,content,note='',expect_current_sha=None,expect_content_sha=None):
+            import_calls.append({'serial':serial,'bundle':bundle,'content':content,'note':note,
+                                 'expect_current_sha':expect_current_sha,'expect_content_sha':expect_content_sha})
             prev_dir=temp/'private-backups'/'prev';prev_dir.mkdir(parents=True,exist_ok=True)
             prev=prev_dir/'smc_login.json';prev.write_bytes(old_content)
             return {'serial':serial,'bundle':bundle,'previous':{'present':True,'path':str(prev),'sha256':device.account_digest(old_content)},
@@ -809,18 +1153,33 @@ def check_account():
             if not wait_idle():errors.append('import:timeout')
             if not confirm.called:errors.append('import:no-confirmation')
             if not confirm.call_args.args[1].count('划掉游戏'):errors.append('import:no-game-closed-warning')
-        if len(import_calls)!=1 or import_calls[0][2]!=new_content or import_calls[0][3]!='另一个账号.json':
+        if len(import_calls)!=1 or import_calls[0]['content']!=new_content or import_calls[0]['note']!='另一个账号.json':
             errors.append('import:wrong-call')
         if '账号已切换' not in dialog.message_var.get():errors.append('import:no-success-message')
         if dialog.undo_btn.instate(['disabled']):errors.append('undo:not-enabled')
-        if not dialog.last_previous or not dialog.last_previous.get('present'):errors.append('undo:no-previous')
-        # undo sends the previous account back
+        if not dialog.last_switch or not dialog.last_switch.get('previous',{}).get('present'):
+            errors.append('undo:no-record')
+        else:
+            rec=dialog.last_switch
+            if rec.get('bundle')!=game:errors.append('undo:record-bundle')
+            if rec.get('device')!='A'*40:errors.append('undo:record-device')
+            if rec.get('previous',{}).get('sha256')!=device.account_digest(old_content):errors.append('undo:record-sha')
+        # undo sends the previous account back, bound to the recorded target
         with patch.object(device,'import_account_backup',new=fake_import), \
-             patch.object(guided.messagebox,'askyesno',return_value=True):
+             patch.object(guided.messagebox,'askyesno',return_value=True) as confirm_undo:
             dialog.undo()
             if not wait_idle():errors.append('undo:timeout')
-        if len(import_calls)!=2 or import_calls[1][2]!=old_content or import_calls[1][3]!='撤销切换':
+            if not confirm_undo.called:errors.append('undo:no-confirmation')
+            else:
+                body=confirm_undo.call_args.args[1]
+                if '目标游戏' not in body or game not in body:errors.append('undo:confirm-no-target')
+        if len(import_calls)!=2 or import_calls[1]['content']!=old_content or import_calls[1]['note']!='撤销切换':
             errors.append('undo:wrong-call')
+        else:
+            # undo must re-verify the on-device digest and the backup digest before writing
+            if not import_calls[1]['expect_current_sha']:errors.append('undo:no-current-sha-check')
+            if import_calls[1]['expect_content_sha']!=device.account_digest(old_content):
+                errors.append('undo:no-content-sha-check')
         if '已导回切换前的账号' not in dialog.message_var.get():errors.append('undo:no-success-message')
         # a corrupted / non-JSON file is rejected before any device write
         bad=temp/'损坏的备份.json'
