@@ -50,12 +50,18 @@ SOURCE = (
     'friendly_errors.py', 'diagnostics.py', 'tests.py', 'guide_tests.py', 'review_regressions.py',
     'manifest.json', 'platform-files.json', 'CrowStart.cs', 'CrowStart.manifest',
     'build_package.py', 'onboarding.py', 'update_tests.py', 'requirements.txt', 'LICENSE', 'THIRD_PARTY_NOTICES.txt',
+    'updater.py',
 )
 REVIEWED = {
     'guided.py', 'workflow.py', 'platform_tools.py', 'manifest.json', 'core.py', 'device.py',
     'guide_tests.py', 'diagnostics.py', 'build_package.py', '从这里开始.txt', 'iLoader-PROVENANCE.json',
     'onboarding.py', 'update_tests.py', '小更新使用说明.txt', 'CrowStart.cs', 'THIRD_PARTY_NOTICES.txt',
+    '使用说明.txt', 'updater.py',
 }
+# Documents the release must ship next to the wizard. The save-bridge page is an
+# offline converter by 卟啉君 and is copied as-is (never re-authored here).
+DELIVERED_DOCS = ('从这里开始.txt', '使用说明.txt', '小更新使用说明.txt')
+SAVE_BRIDGE_NAME = 'SMC-Save-Bridge-offline.html'
 LOADER_REPLACEMENTS = {
     'tools/iloader-windows-x64.exe': (
         ROOT / 'upstream-v2.4.8-setup.exe',
@@ -333,6 +339,15 @@ def release():
         shutil.copy2(ROOT / name, OUT / name)
     copy_pinned(ROOT / '从这里开始.txt', OUT / 'docs' / '从这里开始.txt',
                 review['reviewed_file_sha256']['从这里开始.txt'])
+    # 使用说明.txt is the click-by-click manual and must ship with every package.
+    copy_pinned(ROOT / '使用说明.txt', OUT / 'docs' / '使用说明.txt',
+                review['reviewed_file_sha256']['使用说明.txt'])
+    shutil.copy2(ROOT / '小更新使用说明.txt', OUT / 'docs' / '小更新使用说明.txt')
+    # The offline save-bridge converter (卟啉君工具箱) is shipped as-is so account
+    # backups can be converted between PC / Android / iOS without any upload.
+    bridge = ROOT / 'docs' / SAVE_BRIDGE_NAME
+    require(bridge.is_file(), 'SAVE_BRIDGE_MISSING')
+    shutil.copy2(bridge, OUT / 'docs' / SAVE_BRIDGE_NAME)
     with (OUT / 'docs' / '全能签与账号指南.txt').open('x', encoding='utf-8-sig') as manual:
         manual.write(onboarding.manual_text())
     shutil.copy2(ROOT / 'iLoader-PROVENANCE.json', OUT / 'sources' / 'iLoader-PROVENANCE.json')

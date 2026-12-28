@@ -1,10 +1,11 @@
 """Offline tests of the release guide and the two 0.4.3 package layouts."""
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 import hashlib
 import json
 from pathlib import Path
 import shutil
+import socket
 import tempfile
 import time
 import tkinter as tk
@@ -27,6 +28,60 @@ def sample(**changes):
     return dict({'CFBundleIdentifier':core.GAME_PREFIX, 'CFBundleShortVersionString':'1.0.18257',
                  'CFBundleVersion':'2062603', 'UIFileSharingEnabled':True,
                  'LSSupportsOpeningDocumentsInPlace':True}, **changes)
+
+
+@contextmanager
+def isolated_no_device():
+    """Block USB, network, update checks and external processes for a whole test.
+
+    Active from before the first window is created until after the last one is
+    destroyed, so no delayed callback (for example the account dialog's 220 ms
+    auto-scan) can escape the mocks and touch a real device or the network.
+    """
+    blockers = start_isolation()
+    try:
+        yield
+    finally:
+        stop_isolation(blockers)
+
+
+def start_isolation():
+    """Block outbound network, USB, updates and external processes.
+
+    Only the application's own network entry points are blocked. The socket
+    primitives are left alone because asyncio's ProactorEventLoop builds a
+    loopback socketpair when a new event loop is created.
+    """
+    import requests
+    import urllib.request
+    blockers = [
+        patch.object(requests.sessions.Session, 'request',
+                     side_effect=AssertionError('network forbidden')),
+        patch('requests.get', side_effect=AssertionError('network forbidden')),
+        patch('requests.post', side_effect=AssertionError('network forbidden')),
+        patch('requests.head', side_effect=AssertionError('network forbidden')),
+        patch('urllib.request.urlopen', side_effect=AssertionError('network forbidden')),
+        patch('subprocess.Popen', side_effect=AssertionError('external process forbidden')),
+        patch('subprocess.run', side_effect=AssertionError('external process forbidden')),
+        patch.object(updater, '_request_json',
+                     side_effect=updater.UpdateError('network forbidden')),
+        patch.object(device, 'devices',
+                     side_effect=core.SetupError('USB forbidden')),
+        patch.object(device, 'device_overview',
+                     side_effect=core.SetupError('USB forbidden')),
+        patch.object(device, 'connect',
+                     side_effect=core.SetupError('USB forbidden')),
+        patch.object(onboarding, 'scan_games',
+                     side_effect=core.SetupError('USB forbidden')),
+    ]
+    for blocker in blockers:
+        blocker.start()
+    return blockers
+
+
+def stop_isolation(blockers):
+    for blocker in blockers:
+        blocker.stop()
 
 
 @asynccontextmanager
@@ -233,13 +288,90 @@ class UpdateTests(unittest.TestCase):
 
 
     def test_device_profile_lookup_and_masking(self):
-        self.assertEqual(device.lookup_model('iPhone15,2'), ('iPhone 14 Pro', 6, 'A16'))
-        self.assertEqual(device.lookup_model('iPad13,8'), ('iPad Pro 12.9 英寸（第五代）', 8, 'M1'))
-        self.assertEqual(device.lookup_model('iPhone99,9'), ('iPhone99,9', None, '未识别'))
+        self.assertEqual(device.lookup_model('iPhone15,2'), ('iPhone 14 Pro', 6, 'A16', '6 GB'))
+        self.assertEqual(device.lookup_model('iPad13,8'), ('iPad Pro 12.9 英寸（第五代）', 8, 'M1', '8 GB'))
+        self.assertEqual(device.lookup_model('iPhone99,9'), ('iPhone99,9', None, '未识别', '未知'))
         self.assertEqual(device.mask_identifier('F2L12345678K2P'), 'F2L…8K2P')
         self.assertEqual(device.mask_identifier('00008120-001A1B2C3D4E5F60', 4, 4), '0000…5F60')
         self.assertEqual(device.mask_identifier('short'), '已隐藏')
         self.assertEqual(device.mask_identifier(''), '—')
+
+    def test_ipad16_m4_is_13_inch_and_ram_follows_storage(self):
+        # iPad16,5 / iPad16,6 are the 13-inch M4 models
+        for ident in ('iPad16,5', 'iPad16,6'):
+            name, ram_gb, chip, ram_text = device.lookup_model(ident, 256 * 1024 ** 3)
+            self.assertIn('13 英寸', name, ident)
+            self.assertEqual(chip, 'M4')
+            self.assertEqual(ram_gb, 8, ident)
+        # 1 TB and up get the 16 GB tier
+        name, ram_gb, chip, ram_text = device.lookup_model('iPad16,5', 2 * 1024 ** 4)
+        self.assertEqual(ram_gb, 16)
+        self.assertIn('16 GB', ram_text)
+        # capacity unknown -> report the range, never a single guess
+        name, ram_gb, chip, ram_text = device.lookup_model('iPad16,5', None)
+        self.assertIsNone(ram_gb)
+        self.assertIn('8', ram_text)
+        self.assertIn('16', ram_text)
+        name, ram_gb, chip, ram_text = device.lookup_model('iPad16,6', 0)
+        self.assertIsNone(ram_gb)
+        self.assertIn('储存', ram_text)
+
+    def test_storage_zero_is_insufficient_and_unknown_is_none(self):
+        manifest = core.load_manifest()
+        # data volume really full -> 空间不足, not 未识别
+        info = {'ios': '18.0', 'ram_gb': 8, 'ram_text': '8 GB', 'battery': 90,
+                'total_bytes': 64 * 1024 ** 3, 'free_bytes': 0}
+        report = device.evaluate_device(info, manifest)
+        self.assertEqual(report['storage']['level'], 'fail')
+        self.assertEqual(report['storage']['short'], '空间不足')
+        storage_row = [c for c in report['checks'] if c['key'] == 'storage'][0]
+        self.assertEqual(storage_row['level'], 'fail')
+        self.assertIn('0.0 GB', storage_row['value'])
+        # unknown free space -> 未识别 / 空间未知, and free_bytes is None not 0
+        info2 = dict(info, free_bytes=None)
+        report2 = device.evaluate_device(info2, manifest)
+        self.assertEqual(report2['storage']['level'], 'unknown')
+        self.assertEqual(report2['storage']['short'], '空间未知')
+        storage_row2 = [c for c in report2['checks'] if c['key'] == 'storage'][0]
+        self.assertEqual(storage_row2['level'], 'unknown')
+        # missing field behaves like unknown
+        info3 = dict(info); info3.pop('free_bytes')
+        report3 = device.evaluate_device(info3, manifest)
+        self.assertEqual(report3['storage']['level'], 'unknown')
+        # just below the minimum reads as insufficient with the shortfall
+        need = device.minimum_requirements(manifest)['min_free_bytes']
+        info4 = dict(info, free_bytes=need - 1)
+        report4 = device.evaluate_device(info4, manifest)
+        self.assertEqual(report4['storage']['level'], 'fail')
+        self.assertIn('还需要', report4['storage']['text'])
+        # exactly at the minimum is tight but sufficient
+        info5 = dict(info, free_bytes=need)
+        report5 = device.evaluate_device(info5, manifest)
+        self.assertIn(report5['storage']['level'], ('warn', 'ok'))
+
+    def test_free_space_never_falls_back_to_system_volume(self):
+        # TotalDataAvailable = 0 must stay 0 even though TotalSystemAvailable is large
+        client = type('C', (), {})()
+        client.all_values = {'ProductType': 'iPhone15,2', 'ProductVersion': '18.0',
+                             'BuildVersion': '22A', 'DeviceName': 'T', 'SerialNumber': 'F2L12345678K2P',
+                             'UniqueDeviceID': '00008120-001A1B2C3D4E5F60', 'DeviceClass': 'iPhone'}
+        async def get_value(domain=None):
+            if domain == 'com.apple.disk_usage':
+                return {'TotalDataCapacity': 64 * 1024 ** 3,
+                        'TotalDataAvailable': 0,
+                        'TotalSystemAvailable': 20 * 1024 ** 3}
+            return {}
+        client.get_value = get_value
+        info = asyncio.run(device.overview_from_client(client))
+        self.assertEqual(info['free_bytes'], 0, 'data volume full must not borrow the system volume')
+        # absent data fields -> unknown (None), still no system-volume substitution
+        async def get_value2(domain=None):
+            if domain == 'com.apple.disk_usage':
+                return {'TotalSystemAvailable': 20 * 1024 ** 3}
+            return {}
+        client.get_value = get_value2
+        info2 = asyncio.run(device.overview_from_client(client))
+        self.assertIsNone(info2['free_bytes'])
 
     def test_minimum_requirements_follow_manifest_sizes(self):
         manifest = core.load_manifest()
@@ -479,6 +611,9 @@ class UpdateChannelTests(unittest.TestCase):
         self.assertFalse(updater.is_newer('2.4.7', '2.4.8'))
         self.assertGreater(updater.parse_version('2.4.10'), updater.parse_version('2.4.9'))
         self.assertEqual(updater.parse_version('v2.4.8'), updater.parse_version('2.4.8'))
+        # official sources: the original project repo for the app, upstream for iLoader
+        self.assertEqual(updater.APP_UPDATE_REPO, 'Porphyria0/smc-installers')
+        self.assertEqual(updater.ILOADER_REPO, 'nab138/iloader')
 
     def test_check_iloader_update_reports_new_release(self):
         payload = {
@@ -572,7 +707,9 @@ class UpdateChannelTests(unittest.TestCase):
             with patch.object(core, 'package_root', return_value=root), \
                  patch.object(core, 'resource_root', return_value=root), \
                  patch.object(updater, '_download', side_effect=fake_download), \
-                 patch.object(updater, '_extract_iloader_runtime', return_value=None):
+                 patch.object(updater, '_extract_iloader_runtime', return_value=None), \
+                 patch.object(updater, 'verify_native_launcher',
+                              return_value=(True, {'status': 'READY'})):
                 # no runtime extract: only the setup is replaced
                 summary = updater.apply_iloader_update(info, log=lambda _t: None)
             self.assertEqual(summary['version'], '2.4.9')
@@ -583,20 +720,56 @@ class UpdateChannelTests(unittest.TestCase):
             data = json.loads(manifest.read_text(encoding='utf-8'))
             self.assertEqual(data['tools']['iloader']['version'], '2.4.9')
 
+    def test_iloader_update_requires_trusted_digest(self):
+        info = {'ready': False, 'latest': '2.4.9', 'setup': {'url': 'https://x/s.exe', 'size': 5, 'digest': ''},
+                'msi': None}
+        with self.assertRaisesRegex(core.SetupError, 'SHA-256'):
+            updater.apply_iloader_update(info, log=lambda _t: None)
+        info2 = {'ready': True, 'latest': '2.4.9', 'setup': {'url': 'https://x/s.exe', 'size': 5, 'digest': ''},
+                 'msi': None}
+        with self.assertRaisesRegex(core.SetupError, 'SHA-256'):
+            updater.apply_iloader_update(info2, log=lambda _t: None)
+
+    def test_iloader_update_rolls_back_when_native_check_fails(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            tools = root / 'tools'; tools.mkdir(parents=True)
+            (tools / updater.ILOADER_SETUP_NAME).write_bytes(b'old-setup')
+            payload = b'new-setup-bytes'
+            info = {'ready': True, 'latest': '2.4.9', 'release_url': 'https://x',
+                    'setup': {'url': 'https://x/s.exe', 'size': len(payload),
+                              'digest': 'sha256:' + hashlib.sha256(payload).hexdigest()},
+                    'msi': None}
+            def fake_download(url, dest, **kwargs):
+                dest = Path(dest); dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(payload)
+                return {'path': str(dest), 'bytes': len(payload), 'sha256': hashlib.sha256(payload).hexdigest()}
+            with patch.object(core, 'package_root', return_value=root), \
+                 patch.object(core, 'resource_root', return_value=root), \
+                 patch.object(updater, '_download', side_effect=fake_download), \
+                 patch.object(updater, 'verify_native_launcher',
+                              return_value=(False, {'status': 'DAMAGED'})):
+                with self.assertRaisesRegex(core.SetupError, '原生校验'):
+                    updater.apply_iloader_update(info, log=lambda _t: None)
+            # the old tools are back and nothing claims success
+            self.assertEqual((tools / updater.ILOADER_SETUP_NAME).read_bytes(), b'old-setup')
+
     def test_apply_app_update_replaces_package_and_keeps_game_files(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / 'game-files').mkdir()
             (root / 'game-files' / 'SMC-Crow-Offline-SideStore.ipa').write_bytes(b'game')
             (root / 'Crow-iOS-Installer.exe').write_bytes(b'old-exe')
+            (root / '启动安装向导.exe').write_bytes(b'old-launcher')
             (root / 'docs').mkdir()
             (root / 'docs' / '从这里开始.txt').write_text('old', encoding='utf-8')
-            # build a fake update zip
+            # build a fake update zip that ships the launcher too
             import io
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, 'w') as zf:
                 zf.writestr('update.json', json.dumps({'replace': ['Crow-iOS-Installer.exe', 'docs']}))
                 zf.writestr('Crow-iOS-Installer.exe', b'new-exe')
+                zf.writestr(updater.LAUNCHER_NAME, b'new-launcher')
                 zf.writestr('docs/从这里开始.txt', 'new')
                 zf.writestr('game-files/SMC-Crow-Offline-SideStore.ipa', b'EVIL')
             payload = buf.getvalue()
@@ -608,14 +781,80 @@ class UpdateChannelTests(unittest.TestCase):
                 dest.write_bytes(payload)
                 return {'path': str(dest), 'bytes': len(payload), 'sha256': hashlib.sha256(payload).hexdigest()}
             with patch.object(core, 'package_root', return_value=root), \
-                 patch.object(updater, '_download', side_effect=fake_download):
+                 patch.object(updater, '_download', side_effect=fake_download), \
+                 patch.object(updater, 'verify_native_launcher',
+                              return_value=(True, {'status': 'READY'})):
                 summary = updater.apply_app_update(info, log=lambda _t: None)
             self.assertTrue(summary['restart_required'])
             self.assertEqual((root / 'Crow-iOS-Installer.exe').read_bytes(), b'new-exe')
+            self.assertEqual((root / updater.LAUNCHER_NAME).read_bytes(), b'new-launcher')
             self.assertEqual((root / 'docs' / '从这里开始.txt').read_text(encoding='utf-8'), 'new')
             # game payload must stay untouched even if the zip contains a copy
             self.assertEqual((root / 'game-files' / 'SMC-Crow-Offline-SideStore.ipa').read_bytes(), b'game')
             self.assertTrue(Path(summary['backup']).is_dir())
+
+    def test_apply_app_update_requires_trusted_digest(self):
+        asset = {'name': 'Crow-iOS-update.zip', 'size': 10, 'url': 'https://x/u.zip', 'digest': ''}
+        with self.assertRaisesRegex(core.SetupError, 'SHA-256'):
+            updater.apply_app_update({'kind': 'app', 'latest': '0.4.4', 'bundle': asset},
+                                     log=lambda _t: None)
+
+    def test_apply_app_update_requires_launcher_in_package(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'Crow-iOS-Installer.exe').write_bytes(b'old-exe')
+            import io
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, 'w') as zf:
+                zf.writestr('Crow-iOS-Installer.exe', b'new-exe')
+            payload = buf.getvalue()
+            asset = {'name': 'Crow-iOS-update.zip', 'size': len(payload), 'url': 'https://x/u.zip',
+                     'digest': 'sha256:' + hashlib.sha256(payload).hexdigest()}
+            def fake_download(url, dest, **kw):
+                dest = Path(dest); dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(payload)
+                return {'path': str(dest), 'bytes': len(payload), 'sha256': hashlib.sha256(payload).hexdigest()}
+            with patch.object(core, 'package_root', return_value=root), \
+                 patch.object(updater, '_download', side_effect=fake_download):
+                with self.assertRaisesRegex(core.SetupError, '不完整'):
+                    updater.apply_app_update({'kind': 'app', 'latest': '0.4.4', 'bundle': asset},
+                                             log=lambda _t: None)
+            self.assertEqual((root / 'Crow-iOS-Installer.exe').read_bytes(), b'old-exe')
+
+    def test_check_app_update_requires_ios_asset_and_trusted_digest(self):
+        # a zip with no iOS/crow marker is never used
+        payload = {'tag_name': 'v0.4.4', 'body': '', 'html_url': 'https://x', 'published_at': '',
+                   'assets': [{'name': 'random-files.zip', 'size': 9, 'browser_download_url': 'https://x/r.zip',
+                               'url': '', 'digest': 'sha256:' + 'd' * 64}]}
+        with patch.object(updater, '_request_json', return_value=payload):
+            info = updater.check_app_update()
+        self.assertIsNone(info['bundle'])
+        self.assertFalse(info['available'])
+        # the right name but no published SHA-256 -> detected but not ready
+        payload2 = {'tag_name': 'v0.4.4', 'body': '', 'html_url': 'https://x', 'published_at': '',
+                    'assets': [{'name': 'Crow-iOS-update.zip', 'size': 9, 'browser_download_url': 'https://x/u.zip',
+                                'url': '', 'digest': ''}]}
+        with patch.object(updater, '_request_json', return_value=payload2):
+            info2 = updater.check_app_update()
+        self.assertIsNotNone(info2['bundle'])
+        self.assertFalse(info2['ready'])
+        self.assertFalse(info2['available'])
+        self.assertIn('SHA-256', info2['notes'])
+
+    def test_offline_or_missing_release_stays_usable(self):
+        with patch.object(updater, '_request_json',
+                          side_effect=updater.UpdateError('连接 GitHub 失败')):
+            result = updater.check_all_updates()
+        self.assertFalse(result['any_available'])
+        self.assertTrue(result['errors'])
+        self.assertFalse(result['app'].get('available'))
+        # a repo with no release is reported, not an error
+        with patch.object(updater, '_release_payload',
+                          return_value={'tag': '', 'version': '', 'notes': '', 'url': 'https://x',
+                                        'published_at': '', 'assets': [], 'missing': True}):
+            info = updater.check_app_update()
+        self.assertTrue(info['missing_release'])
+        self.assertFalse(info['available'])
 
     def test_update_dialog_lists_both_channels(self):
         import guided
@@ -974,6 +1213,289 @@ class AccountSwitchSecurityTests(unittest.TestCase):
                 except Exception: pass
 
 
+class WizardGuardTests(unittest.TestCase):
+    """Busy/transition gating and stale-result rejection in the wizard and device strip."""
+
+    def test_first_choice_wins_while_busy(self):
+        """Double-clicking two routes, or clicking renew mid-check, must keep the first choice."""
+        root = tk.Tk()
+        try:
+            app = guided.Guide(root, auto_probe=False, show_first_run=False, auto_update=False)
+            app.compact = False   # keep start() from opening a directory dialog
+            seen = []
+            def fake_run(title, fn, done):
+                seen.append(title)
+            app.run = fake_run
+            app.start(external=True)
+            self.assertTrue(app.session.external_signing)
+            self.assertFalse(app.renew_only)
+            self.assertFalse(app.pc_renew)
+            self.assertEqual(len(seen), 1)
+            # now the wizard is busy: further clicks must change nothing
+            app.busy = True
+            app.start(pc_renew=True)
+            app.start(renew_only=True)
+            app.renew_options()
+            app.choose_directory()
+            self.assertTrue(app.session.external_signing, 'first choice must stick')
+            self.assertFalse(app.renew_only)
+            self.assertFalse(app.pc_renew)
+            self.assertEqual(len(seen), 1, 'no second run may be started while busy')
+            # a page change is also refused mid-run
+            before_stage = app.stage
+            app.screen('connect', 't', 'x', 'b', lambda: None)
+            self.assertEqual(app.stage, before_stage)
+            app.busy = False
+            # once free, a new choice is accepted
+            app.start(pc_renew=True)
+            self.assertTrue(app.pc_renew)
+            self.assertFalse(app.session.external_signing)
+            self.assertEqual(len(seen), 2)
+        finally:
+            try: root.destroy()
+            except Exception: pass
+
+    def test_late_device_probe_result_is_discarded(self):
+        """A stale answer from an older probe must never replace the newest one."""
+        root = tk.Tk()
+        try:
+            app = guided.Guide(root, auto_probe=False, show_first_run=False, auto_update=False)
+            app._auto_probe_enabled = True
+            app._device_probe_running = True
+            app._device_probe_seq = 5
+            app.device_state = {'state': 'connected', 'model': 'B', 'free_bytes': 1 * 1024 ** 3}
+            # a late result for an older request (seq 4) arrives
+            app._device_queue.put({'state': 'connected', 'model': 'A', 'free_bytes': 32 * 1024 ** 3, '_seq': 4})
+            app._collect_device_probe()
+            self.assertEqual(app.device_state.get('model'), 'B',
+                             'the late A answer must be dropped, B stays on screen')
+            # the current request's answer (seq 5) is accepted
+            app._device_probe_running = True
+            app._device_queue.put({'state': 'connected', 'model': 'B', 'free_bytes': 2 * 1024 ** 3, '_seq': 5})
+            app._collect_device_probe()
+            self.assertEqual(app.device_state.get('free_bytes'), 2 * 1024 ** 3)
+        finally:
+            try: root.destroy()
+            except Exception: pass
+
+    def test_manual_refresh_invalidates_in_flight_probe(self):
+        root = tk.Tk()
+        try:
+            app = guided.Guide(root, auto_probe=False, show_first_run=False, auto_update=False)
+            app._auto_probe_enabled = True
+            app._device_probe_running = True
+            app._device_probe_seq = 3
+            app.device_state = {'state': 'connected', 'model': 'B'}
+            # user presses 重新检测 while the old probe is still running
+            app._device_probe_now(manual=True)
+            self.assertEqual(app._device_probe_seq, 4)
+            # the old answer can no longer win
+            app._device_queue.put({'state': 'connected', 'model': 'A', '_seq': 3})
+            app._collect_device_probe()
+            self.assertEqual(app.device_state.get('model'), 'B')
+        finally:
+            try: root.destroy()
+            except Exception: pass
+
+    def test_confirm_uses_the_displayed_profile(self):
+        """The confirm dialog must read the same profile the strip is showing."""
+        root = tk.Tk()
+        try:
+            app = guided.Guide(root, auto_probe=False, show_first_run=False, auto_update=False)
+            app.compact = False
+            app.choice_games = []
+            app.open_sign_game = lambda *a, **k: None
+            app.session.select('A' * 40)
+            shown = {'state': 'connected', 'product_type': 'iPhone15,2', 'model': 'iPhone 14 Pro',
+                     'ios': '18.0', 'ram_gb': 6, 'ram_text': '6 GB', 'battery': 90,
+                     'total_bytes': 64 * 1024 ** 3, 'free_bytes': 32 * 1024 ** 3}
+            app.device_state = shown
+            app.snapshot = {'overview': {'state': 'connected', 'product_type': 'iPhone99,9',
+                                        'ios': '9.0', 'free_bytes': 0, 'total_bytes': 0}}
+            captured = {}
+            original = device.evaluate_device
+            def spy(info, manifest):
+                captured.update(info)
+                return original(info, manifest)
+            with patch.object(device, 'evaluate_device', side_effect=spy), \
+                 patch.object(guided.messagebox, 'askyesno', return_value=False):
+                app.confirm_device()
+            self.assertEqual(captured.get('product_type'), 'iPhone15,2',
+                             'confirmation must use the displayed profile, not a stale snapshot')
+        finally:
+            try: root.destroy()
+            except Exception: pass
+
+
+class RegressionSyntheticTests(unittest.TestCase):
+    """Synthetic-data regressions and concurrency/GC invariants (no real device)."""
+
+    def test_worker_threads_restore_gc_state(self):
+        """Background workers disable cyclic GC while running and restore it after."""
+        import gc
+        import threading
+        self.assertTrue(gc.isenabled())
+        done = []
+        seen = []
+        def work():
+            seen.append(gc.isenabled())
+            done.append(1)
+        core.start_worker(work)
+        end = time.time() + 5
+        while time.time() < end and len(done) < 1:
+            time.sleep(0.01)
+        self.assertEqual(len(done), 1, 'worker must complete')
+        self.assertFalse(seen[0], 'GC must be disabled inside the worker')
+        self.assertTrue(gc.isenabled(), 'GC must be re-enabled on the main thread')
+        # several concurrent workers must not leave GC disabled either
+        done.clear()
+        for _ in range(4):
+            core.start_worker(lambda: done.append(1))
+        end = time.time() + 5
+        while time.time() < end and len(done) < 4:
+            time.sleep(0.01)
+        self.assertEqual(len(done), 4)
+        self.assertTrue(gc.isenabled())
+
+    def test_tk_updates_are_marshalled_through_a_queue(self):
+        """Workers must never touch Tk; results travel through a queue to a Tk callback."""
+        import inspect
+        source = inspect.getsource(guided.Guide._run_background)
+        self.assertIn('queue.Queue', source)
+        self.assertIn('after', source)
+        self.assertNotIn('winfo_', source, 'the worker body must not touch Tk widgets')
+
+    def test_account_switch_end_to_end_with_synthetic_data(self):
+        from tests import FakeAfc
+        payload = b'{"username":"synthetic","token":"t0ken","udid":"0000","nick":"\xe6\x9c\xba\xe7\x94\xb2"}'
+        with tempfile.TemporaryDirectory() as folder:
+            context = core.Context(Path(folder), manifest={})
+            context.backup_directory = Path(folder) / 'private'
+            context.journal = Path(folder) / 'private' / 'sessions' / 's.json'
+            context.journal.parent.mkdir(parents=True, exist_ok=True)
+            app = FakeAfc(); app.files['/Documents/smc_login.json'] = b'{"username":"prev"}'
+            row = asyncio.run(device.apply_account_switch(
+                context, 'SERIAL123', core.GAME_PREFIX + '.TEAM', app, payload, note='回归'))
+            self.assertEqual(app.files['/Documents/smc_login.json'], payload)
+            self.assertEqual(row['sha256'], device.account_digest(payload))
+            journal = json.loads(context.journal.read_text(encoding='utf-8'))
+            key = device.account_key('SERIAL123', core.GAME_PREFIX + '.TEAM')
+            self.assertEqual(journal['account_baselines'][key]['sha256'], device.account_digest(payload))
+            self.assertEqual(journal['account_switch_phase']['phase'], 'done')
+            # the pre-switch account is recoverable and byte-identical
+            back = Path(row['previous']['path']).read_bytes()
+            self.assertEqual(back, b'{"username":"prev"}')
+            # a follow-up backup must not be blocked by the older record
+            again = asyncio.run(device.backup_account(
+                context, 'SERIAL123', core.GAME_PREFIX + '.TEAM', app, 'pretransfer_account_backup'))
+            self.assertEqual(again['sha256'], device.account_digest(payload))
+
+    def test_repeated_runs_do_not_accumulate_state(self):
+        """Running the account check twice must not leak lists, dialogs or globals."""
+        first = check_account()
+        second = check_account()
+        self.assertTrue(first['passed'], first.get('account_errors'))
+        self.assertTrue(second['passed'], second.get('account_errors'))
+        self.assertEqual(first['scan_calls'], second['scan_calls'])
+        self.assertEqual(first['import_calls'], second['import_calls'])
+
+
+class HintAndLayoutTests(unittest.TestCase):
+    """One canonical Apple ID hint everywhere; the yellow notice must not clip at 900x610."""
+
+    LONG = core.LOGIN_HINT_SHORT + '\n' + core.LOGIN_HINT_FULL
+
+    def test_login_hint_is_shared_by_all_surfaces(self):
+        self.assertIn('错误码', core.LOGIN_HINT_SHORT)
+        self.assertIn('账户', core.LOGIN_HINT_FULL)
+        self.assertIn('网络', core.LOGIN_HINT_FULL)
+        self.assertIn('Apple 服务', core.LOGIN_HINT_FULL)
+        self.assertIn('iLoader 版本', core.LOGIN_HINT_FULL)
+        # the sign-page tip draws from the same constant
+        self.assertEqual(guided.ILOADER_LOGIN_TIP.split('\n')[0], core.LOGIN_HINT_SHORT)
+        # the offline guides repeat the same four causes and no longer blame iLoader only
+        here = Path(guided.__file__).resolve().parent
+        for name in ('使用说明.txt', '从这里开始.txt'):
+            path = here / name
+            if not path.is_file():
+                path = here.parent / 'docs' / name
+            text = path.read_text(encoding='utf-8-sig', errors='replace')
+            for cause in ('账户', '网络', 'Apple 服务'):
+                self.assertIn(cause, text, name + ' must classify the cause: ' + cause)
+            self.assertIn('错误码', text, name + ' must ask for the concrete error code')
+
+    def test_yellow_notice_not_clipped_at_900x610(self):
+        root = tk.Tk()
+        try:
+            root.geometry('900x610+20+20')
+            app = guided.Guide(root, auto_probe=False, show_first_run=False, auto_update=False)
+            root.update_idletasks(); root.update()
+            app.show_notice(self.LONG * 2)
+            root.update_idletasks(); root.update()
+            label = app.notice
+            req_w = label.winfo_reqwidth()
+            have_w = label.winfo_width()
+            self.assertLessEqual(req_w, have_w + 2,
+                                 f'notice needs {req_w}px but only has {have_w}px')
+            req_h = label.winfo_reqheight()
+            have_h = label.winfo_height()
+            self.assertLessEqual(req_h, have_h + 2,
+                                 f'notice needs {req_h}px tall but has {have_h}px')
+            # wraplength must be in screen units, i.e. smaller than the pixel width
+            self.assertLess(int(label.cget('wraplength')), have_w)
+        finally:
+            try: root.destroy()
+            except Exception: pass
+
+
+class ReleaseProcessTests(unittest.TestCase):
+    """Build/review lists must cover the shipped guides, save-bridge page and updater."""
+
+    def test_review_scope_covers_shipped_documents(self):
+        import build_package
+        scope = set(build_package.REVIEWED)
+        for name in ('从这里开始.txt', '使用说明.txt', '小更新使用说明.txt', 'guided.py', 'updater.py'):
+            self.assertIn(name, scope, name + ' must be in the review scope')
+
+    def test_save_bridge_page_is_present_and_offline(self):
+        import guided
+        page = guided.save_bridge_page()
+        self.assertIsNotNone(page)
+        text = page.read_text(encoding='utf-8', errors='replace')
+        self.assertIn('SMC 存档中转站', text)
+        for marker in ('<script src=', 'XMLHttpRequest', 'fetch('):
+            self.assertNotIn(marker, text)
+
+    def test_no_private_paths_in_shipped_guides(self):
+        import guided
+        here = Path(guided.__file__).resolve().parent
+        for name in ('从这里开始.txt', '使用说明.txt', '小更新使用说明.txt'):
+            path = here.parent / name if name == '从这里开始.txt' else here / name
+            if not path.is_file():
+                path = here.parent / 'docs' / name
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding='utf-8-sig', errors='replace')
+            self.assertNotIn('C:\\Users\\', text, name + ' must not contain private paths')
+            self.assertNotIn('D:\\SMCIOS', text, name + ' must not contain private paths')
+
+    def test_guides_do_not_teach_bypassing_windows_warning(self):
+        import guided
+        here = Path(guided.__file__).resolve().parent
+        for name in ('使用说明.txt', '从这里开始.txt'):
+            path = here / name
+            if not path.is_file():
+                path = here.parent / 'docs' / name
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding='utf-8-sig', errors='replace')
+            self.assertNotIn('仍要运行', text, name + ' must not tell users to click through the warning')
+        manual = here / '使用说明.txt'
+        if manual.is_file():
+            text = manual.read_text(encoding='utf-8-sig', errors='replace')
+            self.assertIn('--check', text, 'the manual should point at the integrity check instead')
+
+
 def check_layout():
     """Inspect Tk's own widget rectangles and callbacks. No USB operations, installs or browser."""
     root=tk.Tk()
@@ -1044,6 +1566,7 @@ def check_layout():
 
 def check_account():
     """Exercise the account backup/switch dialog with simulated device/files. No USB or network."""
+    blockers = start_isolation()
     root=tk.Tk(); errors=[]; temp=Path(tempfile.mkdtemp(prefix='crow-account-'))
     app=None; dialog=None; created=[]
     try:
@@ -1073,7 +1596,9 @@ def check_account():
             pump(40)
             return not dialog.pending
 
-        app.show_account_backup();dialog=app._account_dialog
+        # auto_scan is off: the dialog must never reach the device on its own, so the
+        # 220 ms timer cannot run outside the mocked scan below
+        app.show_account_backup(auto_scan=False);dialog=app._account_dialog
         if dialog is None or not dialog.window.winfo_exists():errors.append('dialog:not-open')
         if not app._account_dialog_open:errors.append('dialog:flag-not-set')
         dialog.window.attributes('-alpha',0.0)
@@ -1098,24 +1623,38 @@ def check_account():
         if not opened or 'SMC-Save-Bridge-offline.html' not in opened[0]:errors.append('bridge:not-opened')
         if not opened or not Path(opened[0]).is_file():errors.append('bridge:missing-file')
 
+        scan_calls=[]
         async def fake_scan():
+            scan_calls.append(1)
             return 'A'*40, [dict(r) for r in rows]
         with patch.object(onboarding,'scan_games',new=fake_scan):
             dialog.scan()
             if not dialog.pending:errors.append('scan:not-started')
             if not wait_idle():errors.append('scan:timeout')
+        # exactly one scan: the 220 ms auto-scan must not fire on its own
+        if len(scan_calls)!=1:errors.append('scan:count:'+str(len(scan_calls)))
+        pump(300)   # long enough for the 220 ms timer had it been armed
+        if len(scan_calls)!=1:errors.append('scan:auto-scan-leaked')
         if dialog.serial!='A'*40 or len(dialog.rows)!=2:errors.append('scan:rows')
         if dialog.choice.current()!=-1:errors.append('scan:auto-selected-multiple')
         if '正在检测' in dialog.message_var.get():errors.append('scan:stale-detecting-message')
         if not dialog.export_btn.instate(['disabled']):errors.append('multiple:buttons-enabled')
-        dialog.choice.current(1);dialog._selection()
-        if not dialog.export_btn.instate(['disabled']):errors.append('incompatible:buttons-enabled')
-        if '不符' not in dialog.device_var.get():errors.append('incompatible:no-warning')
-        dialog.choice.current(0);dialog._selection()
-        if dialog.export_btn.instate(['disabled']) or dialog.import_btn.instate(['disabled']):
-            errors.append('compatible:buttons-disabled')
-        if '匹配' not in dialog.device_var.get() and '声明' not in dialog.device_var.get():
-            errors.append('compatible:hint:'+dialog.device_var.get()[:30])
+        # selecting by index must never overflow the list
+        try:
+            values=list(dialog.choice.cget('values') or ())
+        except Exception:
+            values=[]
+        if len(values)<2:
+            errors.append('choice:values:'+str(len(values)))
+        else:
+            dialog.choice.current(1);dialog._selection()
+            if not dialog.export_btn.instate(['disabled']):errors.append('incompatible:buttons-enabled')
+            if '不符' not in dialog.device_var.get():errors.append('incompatible:no-warning')
+            dialog.choice.current(0);dialog._selection()
+            if dialog.export_btn.instate(['disabled']) or dialog.import_btn.instate(['disabled']):
+                errors.append('compatible:buttons-disabled')
+            if '匹配' not in dialog.device_var.get() and '声明' not in dialog.device_var.get():
+                errors.append('compatible:hint:'+dialog.device_var.get()[:30])
 
         export_info={}
         async def fake_export(context,serial,bundle,note=''):
@@ -1193,11 +1732,20 @@ def check_account():
             dialog.import_backup();pump(80)
             if len(import_calls)!=before:errors.append('bad-backup:reached-device')
             if not shown or 'JSON' not in str(shown[0]):errors.append('bad-backup:no-error')
+        # repeated retries must never grow the call list without a real new action
+        for _ in range(3):
+            with patch.object(device,'import_account_backup',new=fake_import), \
+                 patch.object(guided.filedialog,'askopenfilename',return_value=str(bad)), \
+                 patch.object(guided.messagebox,'showerror',side_effect=lambda *a,**k:shown.append(a)), \
+                 patch.object(guided.messagebox,'askyesno',return_value=True):
+                dialog.import_backup();pump(40)
+        if len(import_calls)!=2:errors.append('calls:overflow:'+str(len(import_calls)))
         dialog.close();pump(80)
         if dialog.window.winfo_exists():errors.append('close:still-open')
         if app._account_dialog_open or app._account_dialog is not None:errors.append('close:flag-not-cleared')
         return {'passed':not errors,'account_errors':errors[:24],'rows_tested':len(rows),
                 'exported':save_path.is_file(),'imported':len(import_calls)>=2,
+                'scan_calls':len(scan_calls),'import_calls':len(import_calls),
                 'undo_supported':True,'device_operations':0,'network_operations':0}
     finally:
         try:
@@ -1206,6 +1754,7 @@ def check_account():
             pass
         try:root.destroy()
         except Exception:pass
+        stop_isolation(blockers)
         shutil.rmtree(temp,ignore_errors=True)
 
 

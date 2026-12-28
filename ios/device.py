@@ -102,10 +102,34 @@ MODEL_TABLE = {
     'iPad15,7':('iPad（第十一代）',6,'A16'),'iPad15,8':('iPad（第十一代）',6,'A16'),
     'iPad16,1':('iPad mini（第七代）',8,'A17 Pro'),'iPad16,2':('iPad mini（第七代）',8,'A17 Pro'),
     'iPad16,3':('iPad Pro 11 英寸（M4）',8,'M4'),'iPad16,4':('iPad Pro 11 英寸（M4）',8,'M4'),
-    'iPad16,5':('iPad Pro 11 英寸（M4）',16,'M4'),'iPad16,6':('iPad Pro 11 英寸（M4）',16,'M4'),
-    'iPad16,7':('iPad Pro 13 英寸（M4）',8,'M4'),'iPad16,8':('iPad Pro 13 英寸（M4）',8,'M4'),
-    'iPad16,9':('iPad Pro 13 英寸（M4）',16,'M4'),'iPad16,10':('iPad Pro 13 英寸（M4）',16,'M4'),
+    'iPad16,5':('iPad Pro 13 英寸（M4）','storage-m4','M4'),'iPad16,6':('iPad Pro 13 英寸（M4）','storage-m4','M4'),
+    'iPad16,7':('iPad Pro 13 英寸（M4）','storage-m4','M4'),'iPad16,8':('iPad Pro 13 英寸（M4）','storage-m4','M4'),
+    'iPad16,9':('iPad Pro 13 英寸（M4）','storage-m4','M4'),'iPad16,10':('iPad Pro 13 英寸（M4）','storage-m4','M4'),
 }
+
+# Some M4 iPad Pro models ship with 8 GB or 16 GB of RAM depending on the storage
+# tier, and lockdown never reports RAM. When the capacity cannot pin it down we
+# report the range instead of guessing a single number.
+M4_RAM_LOW = 8
+M4_RAM_HIGH = 16
+M4_RAM_TIER_BYTES = 1024 ** 4   # 1 TB and up get the 16 GB tier
+
+
+def resolve_ram(model_row, total_bytes=None):
+    """Turn a MODEL_TABLE row's RAM field into (ram_gb, ram_text).
+
+    ram_gb is a number when it can be decided, otherwise None. ram_text is what the
+    UI should show: a plain number, a range, or 未知.
+    """
+    name, ram, chip = model_row
+    if ram != 'storage-m4':
+        return ram, (f'{ram:g} GB' if ram else '未知')
+    total = _as_int(total_bytes)
+    if total is None or total <= 0:
+        return None, f'{M4_RAM_LOW} 或 {M4_RAM_HIGH} GB（按储存容量）'
+    if total >= M4_RAM_TIER_BYTES:
+        return M4_RAM_HIGH, f'{M4_RAM_HIGH} GB（储存 ≥ 1 TB）'
+    return M4_RAM_LOW, f'{M4_RAM_LOW} GB（储存 < 1 TB）'
 
 MIN_IOS = '13.0'
 MIN_IOS_TUPLE = (13, 0)
@@ -125,11 +149,13 @@ def mask_identifier(value, head=3, tail=4):
     return text[:head] + '…' + text[-tail:]
 
 
-def lookup_model(product_type):
+def lookup_model(product_type, total_bytes=None):
     row = MODEL_TABLE.get(str(product_type or ''))
     if row:
-        return row
-    return (str(product_type or '未知机型'), None, '未识别')
+        name, ram, chip = row
+        ram_gb, ram_text = resolve_ram(row, total_bytes)
+        return (name, ram_gb, chip, ram_text)
+    return (str(product_type or '未知机型'), None, '未识别', '未知')
 
 
 def _as_int(value):
@@ -152,13 +178,19 @@ async def overview_from_client(client):
     """Read-only device profile from an already-open lockdown client (no pairing, no writes)."""
     values = dict(getattr(client, 'all_values', {}) or {})
     product_type = str(values.get('ProductType') or '')
-    model_name, ram_gb, chip = lookup_model(product_type)
     battery = await _quick_value(client, 'com.apple.mobile.battery')
     disk = await _quick_value(client, 'com.apple.disk_usage')
     total = _as_int(disk.get('TotalDataCapacity')) or _as_int(disk.get('TotalDiskCapacity')) or _as_int(disk.get('TotalSystemCapacity')) or 0
-    free = _as_int(disk.get('TotalDataAvailable')) or _as_int(disk.get('AmountDataAvailable')) or _as_int(disk.get('TotalSystemAvailable')) or 0
-    if total and free > total:
+    # Data volume only. A reported 0 means the data volume really is full and must be
+    # shown as insufficient; it must never fall back to the system volume's free space.
+    # Only an absent/invalid field falls through to the legacy name, and if nothing is
+    # known we report None (unknown) instead of 0.
+    free = _as_int(disk.get('TotalDataAvailable'))
+    if free is None:
+        free = _as_int(disk.get('AmountDataAvailable'))
+    if free is not None and total and free > total:
         free = total
+    model_name, ram_gb, chip, ram_text = lookup_model(product_type, total)
     capacity = _as_int(battery.get('BatteryCurrentCapacity'))
     if capacity is not None and capacity > 100:
         capacity = None
@@ -172,6 +204,7 @@ async def overview_from_client(client):
         'product_type': product_type or '未知',
         'chip': chip,
         'ram_gb': ram_gb,
+        'ram_text': ram_text,
         'ios': ios,
         'build': build,
         'device_class': str(values.get('DeviceClass') or ('iPad' if product_type.startswith('iPad') else 'iPhone' if product_type.startswith('iPhone') else '')),
@@ -180,7 +213,7 @@ async def overview_from_client(client):
         'region': str(values.get('RegionInfo') or ''),
         'total_bytes': total,
         'free_bytes': free,
-        'used_bytes': max(0, total - free) if total and free else 0,
+        'used_bytes': max(0, total - free) if (total and free is not None) else 0,
         'battery': capacity,
         'charging': charging,
         'trusted': True,
@@ -230,19 +263,27 @@ def evaluate_device(info, manifest):
     else:
         checks.append({'key': 'ios', 'label': '系统版本', 'value': '未识别', 'need': '≥ ' + req['min_ios'],
                        'level': 'unknown', 'status': '未识别'})
-    # RAM (estimated from model table)
+    # RAM (estimated from model table; a range is shown when storage decides it)
     ram = info.get('ram_gb')
+    ram_text = str(info.get('ram_text') or '')
     if ram:
         ok = float(ram) >= req['min_ram_gb']
-        checks.append({'key': 'ram', 'label': '运行内存', 'value': f'{float(ram):g} GB', 'need': f'≥ {req["min_ram_gb"]:g} GB',
+        shown = ram_text or f'{float(ram):g} GB'
+        checks.append({'key': 'ram', 'label': '运行内存', 'value': shown, 'need': f'≥ {req["min_ram_gb"]:g} GB',
                        'level': 'ok' if ok else 'fail', 'status': '达标' if ok else '内存偏低'})
     else:
-        checks.append({'key': 'ram', 'label': '运行内存', 'value': '未识别（按机型表估算）', 'need': f'≥ {req["min_ram_gb"]:g} GB',
+        checks.append({'key': 'ram', 'label': '运行内存', 'value': ram_text or '未识别（按机型表估算）',
+                       'need': f'≥ {req["min_ram_gb"]:g} GB',
                        'level': 'unknown', 'status': '未识别'})
-    # Storage
-    free = _as_int(info.get('free_bytes')) or 0
+    # Storage. free=0 is a real "data volume full" and must read as 空间不足;
+    # only an unknown (None) value may read as 未识别.
+    raw_free = info.get('free_bytes')
+    free = _as_int(raw_free)
+    free_known = free is not None
+    if not free_known:
+        free = 0
     total = _as_int(info.get('total_bytes')) or 0
-    if free > 0:
+    if free_known:
         if free >= req['rec_free_bytes']:
             level, status = 'ok', '空间充足'
         elif free >= req['min_free_bytes']:
@@ -271,7 +312,7 @@ def evaluate_device(info, manifest):
         overall, short, verdict = 'warn', '配置偏低' if 'warn' in levels else '配置待确认', '基本满足最低配置，但有项目偏低或未识别，请查看详情'
     else:
         overall, short, verdict = 'ok', '满足最低配置', '满足最低配置，可以继续安装'
-    if free > 0:
+    if free_known:
         if free >= req['rec_free_bytes']:
             storage_level, storage_short, storage_text = 'ok', '空间充足', '空间充足，足够下载与安装'
         elif free >= req['min_free_bytes']:

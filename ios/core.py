@@ -34,6 +34,22 @@ MODIFIERS = '王八、寒枭'
 CREDITS = f'原创 {ORIGINAL_AUTHOR} · 修改 {MODIFIERS}'
 GAME_IPA = 'SMC-Crow-Offline-SideStore.ipa'
 
+# One canonical Apple ID login hint, reused by the first-run intro, the sign page,
+# the diagnostics window and the offline guides so they can never disagree.
+# It keeps the concrete error first and separates the four possible causes.
+LOGIN_HINT_SHORT = ('如果 Apple ID 登录报错，先记下具体报错文字和错误码（账户、网络、'
+                    'Apple 服务或 iLoader 版本原因不同），再看「安装诊断」对号入座。')
+LOGIN_HINT_FULL = (
+    '如果 Apple ID 登录报错，先记下具体报错文字和错误码，再按下面区分原因：\n'
+    '· 账户问题（密码不符、账号被锁、验证码收不到）：改用原 Apple 账户在可信设备上重试，'
+    '或按提示解锁/等待冷却；不要反复尝试。\n'
+    '· 网络问题（超时、连接失败、证书验证失败）：换一个网络、核对系统日期时间后再试。\n'
+    '· Apple 服务问题（HTTP 503、gsa.apple.com 无响应）：稍等片刻后重新打开 iLoader 再登录。\n'
+    '· iLoader 版本问题（同一账户在网页能登录、只有 iLoader 一直失败）：'
+    '到 github.com/nab138/iloader/releases 查看新版说明后再试。\n'
+    '求助时把报错原文（去掉密码、验证码、邮箱）放进「安装诊断」或复制求助信息，才能判断是哪一类。'
+)
+
 
 class SetupError(Exception):
     pass

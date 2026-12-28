@@ -59,9 +59,8 @@ MANUAL_RENEWAL=(
 )
 
 ILOADER_LOGIN_TIP=(
-    '如果 Apple ID 登录报错（例如 503、验证失败、验证码收不到或一直登录不上），'
-    '很可能是 iLoader 需要更新了：请到 github.com/nab138/iloader/releases 查看新版说明。'
-    '也可以单独下载官方新版 iloader 使用（不要直接覆盖本包 tools 里的文件，否则摘要校验不通过）。'
+    core.LOGIN_HINT_SHORT
+    + '\n也可以单独下载官方新版 iloader 使用（不要直接覆盖本包 tools 里的文件，否则摘要校验不通过）。'
 )
 
 STORE_INSTALL_HELP=(
@@ -256,9 +255,10 @@ class Guide:
         self.body_label=body
         self.notice=tk.Label(outer,textvariable=self.notice_var,bg=AMBER_BG,fg=AMBER_FG,
                              justify='left',anchor='w',padx=14,pady=9,
-                             font=('Microsoft YaHei UI',10,'bold'),wraplength=900,
+                             font=('Microsoft YaHei UI',10,'bold'),
+                             wraplength=self._wrap_for(900,34),
                              highlightthickness=1,highlightbackground=AMBER_LINE)
-        self.notice.bind('<Configure>',lambda e:self.notice.configure(wraplength=max(220,e.width-34)))
+        self.notice.bind('<Configure>',lambda e:self.notice.configure(wraplength=self._wrap_for(e.width,34)))
         self.extra=ttk.Frame(outer);self.extra.pack(fill='both',expand=True,pady=(8,6))
         self.footer=ttk.Frame(outer);self.footer.pack(side='bottom',fill='x',before=self.extra)
         self.actions=ttk.Frame(self.footer);self.actions.pack(fill='x',pady=2)
@@ -363,11 +363,25 @@ class Guide:
         if not self.steps.winfo_manager():
             self.steps.pack(fill='x',before=self.outer)
 
+    def _wrap_for(self, width_px, padding=24):
+        """Convert a pixel width into Tk screen units so wraplength tracks tk scaling.
+
+        winfo_width()/event.width are pixels; wraplength is in the Tk screen unit that
+        scales with tk scaling. At scaling ≈ 1.33 a raw pixel wraplength is ~1/1.33 too
+        wide, which is why the yellow notice used to overflow and get clipped at 900x610.
+        """
+        try:
+            scale=float(self.root.tk.call('tk','scaling'))
+        except Exception:
+            scale=1.0
+        if not scale or scale<=0:scale=1.0
+        return max(160,int(width_px/scale)-padding)
+
     def show_notice(self,text):
         var=getattr(self,'notice_var',None);label=getattr(self,'notice',None)
         if var is not None:var.set(text)
         if label is not None:
-            label.configure(wraplength=max(280,self.root.winfo_width()-110))
+            label.configure(wraplength=self._wrap_for(max(320,self.root.winfo_width()-80),34))
             if not label.winfo_manager():label.pack(fill='x',pady=(4,8),before=self.extra)
 
     def clear_notice(self):
@@ -375,6 +389,9 @@ class Guide:
         if label is not None and label.winfo_manager():label.pack_forget()
 
     def screen(self,stage,title,text,button,command):
+        # Page changes are frozen while a step runs so a stray click cannot jump
+        # mid-check; the first chosen route keeps control until it finishes.
+        if getattr(self,'busy',False):return
         animate=(getattr(self,'_fx_ready',False) and not getattr(self,'_in_screen',False) and stage!=self.stage)
         token=self._begin_transition(stage,title) if animate else None
         self._in_screen=True
@@ -435,12 +452,12 @@ class Guide:
         ttk.Button(self.secondary,text=text,command=command,style='Soft.TButton').grid(
             row=n//per_row,column=n%per_row,padx=3,pady=3,sticky='ew')
 
-    def show_account_backup(self):
+    def show_account_backup(self, auto_scan=True):
         if getattr(self,'_transition_active',False) or getattr(self,'busy',False):return
         dialog=getattr(self,'_account_dialog',None)
         if dialog is not None and dialog.window.winfo_exists():
             dialog.window.lift();dialog.window.focus_force();return
-        self._account_dialog=AccountSwitchDialog(self)
+        self._account_dialog=AccountSwitchDialog(self, auto_scan=auto_scan)
 
     def show_book(self,key):
         if getattr(self,'_transition_active',False):return
@@ -733,12 +750,18 @@ class Guide:
         if self._device_probe_running or not getattr(self,'_auto_probe_enabled',False):return
         self._device_probe_running=True
         self._device_probe_deadline=time.time()+12
+        # Every probe gets a sequence number; a late result from an older request is
+        # discarded so switching to another device can never show the previous one.
+        self._device_probe_seq=getattr(self,'_device_probe_seq',0)+1
+        seq=self._device_probe_seq
         while True:
             try:self._device_queue.get_nowait()
             except queue.Empty:break
         def work():
             try:result=asyncio.run(self._probe_device_async())
             except Exception:result={'state':'none'}
+            if isinstance(result,dict):
+                result['_seq']=seq
             self._device_queue.put(result)
         core.start_worker(work)
         try:self._device_collect_after=self.root.after(120,self._collect_device_probe)
@@ -758,11 +781,26 @@ class Guide:
             except tk.TclError:pass
             return
         self._device_probe_running=False
-        self.device_state=result if isinstance(result,dict) else {'state':'none'}
+        latest=getattr(self,'_device_probe_seq',0)
+        if isinstance(result,dict):
+            seq=result.get('_seq',0)
+            if seq and seq<latest:
+                # a stale answer from an earlier request: drop it and let the newer
+                # request's result (or the next tick) drive the display
+                return
+            result.pop('_seq',None)
+            self.device_state=result
+        else:
+            self.device_state={'state':'none'}
         self._refresh_device_ui()
 
     def _device_probe_now(self,manual=False):
-        if not getattr(self,'_auto_probe_enabled',False) or self._device_probe_running:return
+        if not getattr(self,'_auto_probe_enabled',False) or self._device_probe_running:
+            # A refresh while a probe is in flight re-arms nothing but must NOT let the
+            # older answer win; bump the sequence so it gets discarded on arrival.
+            if self._device_probe_running and manual:
+                self._device_probe_seq=getattr(self,'_device_probe_seq',0)+1
+            return
         if self.device_state.get('state')!='connected':
             self.device_state={'state':'probing'}
             self._refresh_device_ui()
@@ -1461,8 +1499,12 @@ class Guide:
         self._draw_device_panel()
         if getattr(self,'_auto_probe_enabled',False):self._schedule_device_tick(300)
 
+    def _nav_locked(self):
+        """True while a step is running or a transition is playing: no mode/directory/page changes."""
+        return bool(getattr(self,'busy',False) or getattr(self,'_transition_active',False))
+
     def choose_directory(self):
-        if self.busy or getattr(self,'_transition_active',False):return False
+        if self._nav_locked():return False
         base=Path(self.session.directory)
         value=filedialog.askdirectory(initialdir=str(base if base.is_dir() else base.parent),
             title='选择已解压的完整版目录，或其中的 game-files 文件夹',mustexist=True,parent=self.root)
@@ -1472,7 +1514,7 @@ class Guide:
         return True
 
     def renew_options(self):
-        if getattr(self,'_transition_active',False):return
+        if self._nav_locked():return
         self.screen('renew_options','怎么给原游戏续签？',
                     '用 iLoader 装的游戏，优先选「电脑续签」。先备份角色，保留原游戏。\n'
                     '① 电脑续签：用原苹果账户和原应用标识覆盖安装。只核对游戏和账号，不重复导入资源。\n'
@@ -1486,7 +1528,9 @@ class Guide:
         self.status.set('找不到原账号、签名身份或完整标识时请先停下。不要卸载。')
 
     def start(self,renew_only=False,external=False,pc_renew=False):
-        if getattr(self,'_transition_active',False):return
+        # First choice wins: while a step runs or a page transition plays, further
+        # mode / directory / renew clicks must not change anything (no double-start).
+        if self._nav_locked():return
         if sum(map(bool,(renew_only,external,pc_renew)))>1:
             raise core.SetupError('请返回首页，只选择一种安装或续签方式。')
         if getattr(self,'compact',False) and not (Path(self.session.directory)/core.GAME_IPA).is_file():
@@ -1561,6 +1605,9 @@ class Guide:
         self.snapshot=result;games=game_choices(result,self.session.external_signing);self.before={r['CFBundleIdentifier'] for r in games}
         overview=result.get('overview') if isinstance(result,dict) else None
         if isinstance(overview,dict):
+            # The manual read is authoritative for this screen; invalidate any probe
+            # still in flight so a late answer cannot replace what we are about to show.
+            self._device_probe_seq=getattr(self,'_device_probe_seq',0)+1
             self.device_state={'state':'connected',**overview}
         self.screen('choose','已找到：'+str(result['name'])+'（iOS/iPadOS '+str(result['os'])+'）',
                     '请确认这是你自己的设备。\n'+(('还没检测到全能签安装的游戏。请核对应用标识，或点「全能签与账号指南」查看安装步骤。'
@@ -1599,7 +1646,15 @@ class Guide:
 
     def confirm_device(self):
         game=''
-        overview=self.snapshot.get('overview') if isinstance(getattr(self,'snapshot',None),dict) else None
+        # Use the very profile the strip/details window is showing so the confirmation
+        # can never disagree with what the user is looking at.
+        overview=None
+        state=getattr(self,'device_state',None)
+        if isinstance(state,dict) and state.get('state')=='connected' and state.get('product_type'):
+            overview=state
+        elif isinstance(getattr(self,'snapshot',None),dict):
+            candidate=self.snapshot.get('overview')
+            if isinstance(candidate,dict):overview=candidate
         if isinstance(overview,dict):
             ev=device.evaluate_device(overview,self._manifest_cached())
             if ev['overall']=='fail':
@@ -1696,7 +1751,7 @@ class Guide:
                         +('③ 保持原来的完整应用标识（包括后缀），不要先卸载。原标识为\n'+self.session.game+'\n' if existing else
                           '③ 保持默认应用标识，不要开启多开。\n')+
                         '等 iLoader 明确显示安装成功，再回到本窗口点下方按钮，检查设备上的游戏。\n'
-                        '提示：如果 Apple ID 登录报错，可能是 iLoader 需要更新了，启动后会显示黄色提醒。',
+                        '提示：'+core.LOGIN_HINT_SHORT+' 启动后会显示黄色提醒。',
                         'iLoader 已显示安装成功，检查并继续',self.verify_game)
             self.small('重新复制游戏路径',lambda:self.clipboard(ipa))
             self.small('重新打开 iLoader',lambda:self.open_loader(ipa))
@@ -3078,10 +3133,12 @@ class UpdateDialog:
             pass
 
     def _can_apply(self):
+        if not getattr(self.updater,'AUTO_APPLY_ENABLED',True):
+            return False
         data=self.result or {}
         for key in ('app','iloader'):
             info=data.get(key) or {}
-            if info.get('available') and info.get('ready') is not False and not info.get('error'):
+            if info.get('available') and info.get('ready') and not info.get('error'):
                 return True
         return False
 
@@ -3102,8 +3159,14 @@ class UpdateDialog:
             self._render_rows()
             available=[k for k in ('app','iloader') if (result.get(k) or {}).get('available')]
             if available:
-                self.message_var.set('发现新版本：' + '、'.join(
-                    {'app':'安装器本体','iloader':'iLoader'}[k] for k in available) + '。点「下载并安装更新」开始下载。')
+                names='、'.join({'app':'安装器本体','iloader':'iLoader'}[k] for k in available)
+                if self._can_apply():
+                    self.message_var.set('发现新版本：'+names+'。点「下载并安装更新」开始下载。\n'
+                        '更新会先暂存并校验，替换后必须通过启动器原生校验，否则自动还原。')
+                else:
+                    self.message_var.set('发现新版本：'+names+'。\n'+
+                        (getattr(self.updater,'AUTO_APPLY_BLOCKED_REASON','')
+                         or '该版本缺少可信 SHA-256 摘要，已停用自动写入。')+'\n请点发布页链接手动下载。')
                 self.message.configure(fg='#8a5300')
             elif result.get('errors'):
                 self.message_var.set('部分查询失败：' + result['errors'][0])
@@ -3125,19 +3188,26 @@ class UpdateDialog:
 
     def apply(self):
         if self.pending:return
+        if not getattr(self.updater,'AUTO_APPLY_ENABLED',True):
+            self.message_var.set(getattr(self.updater,'AUTO_APPLY_BLOCKED_REASON','') or '自动写入当前不可用，请到发布页手动下载。')
+            self.message.configure(fg=self.DANGER);return
         data=self.result or {}
         targets=[]
         for key,fn in (('app','安装器本体'),('iloader','iLoader')):
             info=data.get(key) or {}
-            if info.get('available') and not info.get('error'):
+            if info.get('available') and info.get('ready') and not info.get('error'):
                 targets.append((key,fn,info))
         if not targets:
-            self.message_var.set('当前没有可安装的更新。');return
+            self.message_var.set('当前没有可安全安装的更新（缺少可信 SHA-256 摘要的包不会自动写入）。');return
         names='、'.join(f'{fn} {info.get("latest")}' for _k,fn,info in targets)
         if not messagebox.askyesno('确认下载并安装',
-                f'将从 GitHub 下载并替换：\n· {names}\n\n'
-                '替换范围只含安装器与 iLoader 工具；game-files 里的游戏和资源不会改动。\n'
-                '安装器本体更新后需要重启程序。现在继续吗？',
+                f'将从 GitHub 官方发布页下载并替换：\n· {names}\n\n'
+                '· 每个文件都核对发布方提供的 SHA-256 摘要，不符即停止。\n'
+                '· 替换范围只含安装器与 iLoader 工具；game-files 里的游戏、资源、'
+                '账号备份与私人文件不会改动。\n'
+                '· 替换前先备份到 updates 文件夹；替换后必须通过启动器原生校验，'
+                '不通过会自动还原，不会改写校验摘要来放行。\n'
+                '· 安装器本体更新后需要重启程序。现在继续吗？',
                 default=messagebox.NO,parent=self.window):
             return
         self.pending=True
@@ -3168,12 +3238,16 @@ class UpdateDialog:
             self.pending=False
             self.busy_action=''
             results.clear();results.extend(rows)
-            lines=['更新完成。']
+            lines=['更新完成，并已通过启动器原生校验。']
             for row in rows:
                 if row.get('kind')=='iloader':
-                    lines.append(f"iLoader → {row.get('version')}，已替换：{', '.join(row.get('replaced') or [])}")
-                    if not row.get('runtime_updated'):
-                        lines.append('（运行时未能从 MSI 自动解出，已保留原 iloader-runtime 文件）')
+                    if row.get('runtime_updated'):
+                        lines.append(f"iLoader → {row.get('version')}，已替换：{', '.join(row.get('replaced') or [])}")
+                    else:
+                        # the launcher runtime is what actually runs; without it the
+                        # version on the device has NOT really been upgraded
+                        lines.append(f"iLoader 安装版已下载，但运行时未能从 MSI 解出，"
+                                     f"实际运行的仍是原 {core.current_loader_version()}，未完成升级。")
                 else:
                     lines.append(f"安装器本体 → {row.get('version')}，已替换 {len(row.get('applied') or [])} 项")
                     lines.append('请点右上角 × 关闭并重新打开安装器，使新版本生效。')
@@ -3281,7 +3355,7 @@ class FirstRunIntro:
             ('· 想换账号：在首页底部点「备份 / 切换账号」，先把当前账号导出成备份；换号时导入对应备份即可，导入前会自动备份当前账号，也可以一键导回。', 'body'),
             ('四、一定要记住的安全提醒', 'h2'),
             ('· 本向导不会索要你的 Apple 密码、验证码或证书；只在 iLoader 窗口里由你亲自登录。', 'warn'),
-            ('· 如果 Apple ID 登录报错（503、验证失败、验证码收不到、一直登录不上），很可能是 iLoader 需要更新了：请到 github.com/nab138/iloader/releases 查看新版说明。', 'warn'),
+            ('· '+core.LOGIN_HINT_FULL.replace('\n', '\n· '), 'warn'),
             ('· 下载/安装约需 7.1 GB（安装包 3.60 GB + 离线资源 3.49 GB），另需约 1.5 GB 临时空间：手机至少留 8.6 GB，建议 12 GB。', 'warn'),
             ('· 电脑临时盘空间不足（错误 112）时，在 iLoader 步骤点「空间不足 / 错误 112」，换一个空间大的本地盘目录。', 'warn'),
             ('· 配置不达标或空间不足时，向导会弹窗提醒并默认不继续；请先按提示清理空间或更换设备。', 'warn'),

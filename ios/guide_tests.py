@@ -487,7 +487,7 @@ class GuideTests(unittest.TestCase):
             self.assertTrue(Path(row['path']).is_relative_to(private))
             self.assertFalse((payload/'private-backups').exists())
 
-    def test_loader_launch_shows_update_tip_and_avoids_duplicate_window(self):
+    def test_loader_launch_shows_login_tip_and_avoids_duplicate_window(self):
         guide=self.renewal_guide();guide.context=Mock();guide.clipboard=Mock();guide.small=Mock()
         guide.log=None;guide.notice=None;guide.notice_var=None
         guide.loader_temp_parent=None;guide.loader_temp_process=None
@@ -496,8 +496,11 @@ class GuideTests(unittest.TestCase):
         guide.open_loader(Path('game.ipa'))
         notice=guide.show_notice.call_args.args[0]
         self.assertIn('2.4.8',notice)
-        for word in ('Apple ID','登录报错','更新','iLoader'):
+        # the tip keeps the concrete error and classifies the four causes instead of
+        # unconditionally blaming an outdated iLoader
+        for word in ('Apple ID','登录报错','错误码'):
             self.assertIn(word,notice)
+        self.assertIn(core.LOGIN_HINT_SHORT, notice)
         with patch.object(platform_tools,'launch_loader') as launch:
             guide.loader_process.poll.return_value=0
             proc=Mock();launch.return_value=proc
