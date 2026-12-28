@@ -527,10 +527,11 @@ class GuideTests(unittest.TestCase):
 
 def run():
     from review_regressions import ReviewRegressions
-    from update_tests import UpdateTests
+    from update_tests import UpdateTests, UpdateChannelTests
     suite=unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(baseline.OfflineTests),
                              unittest.defaultTestLoader.loadTestsFromTestCase(GuideTests),
                              unittest.defaultTestLoader.loadTestsFromTestCase(UpdateTests),
+                             unittest.defaultTestLoader.loadTestsFromTestCase(UpdateChannelTests),
                              unittest.defaultTestLoader.loadTestsFromTestCase(ReviewRegressions)])
     output=io.StringIO();result=unittest.TextTestRunner(stream=output,verbosity=2).run(suite)
     if not result.wasSuccessful():raise RuntimeError(output.getvalue())

@@ -46,7 +46,7 @@ TOPICS = {
         '回首页选择安装方式。小更新请先选择旧完整版或其中的 game-files（游戏文件夹）。'),
     'components': Topic(WINDOWS, 'iLoader 打不开 / 缺少 Windows 组件',
         '点击后没有窗口、出现空白窗口，或向导提示缺驱动、WebView2 或运行库。',
-        (f'先完全退出原来打开的 iLoader。向导直接启动随包的 {core.LOADER_VERSION} 版。',
+        (f'先完全退出原来打开的 iLoader。向导直接启动随包的 {core.current_loader_version()} 版。',
          '根据向导提示安装完整版中的官方组件。设备驱动用 iTunes，白屏时查网页显示组件（WebView2），缺运行库时点「运行库修复工具」。',
          '官方安装器要求重启时，先重启电脑，再打开本向导。'),
         '点「安装完成，重新检查」，回到设备步骤再打开 iLoader。', (LOADER,)),
@@ -150,7 +150,7 @@ TOPICS = {
         '导入时被退回主屏幕，或提示空间不足。可用储存空间与运行内存是两项检查。',
         ('在 iPhone/iPad 储存空间和 SideStore 的 Storage Explorer 看占用，先保留现有游戏、存档和配对文件。',
          'Clear Data Cache… 会清除临时文件及已卸载应用的备份；先核对再决定是否使用。',
-         f'曾有一台 iPhone 用旧版 iLoader 2.4.1、原 Apple 账户和原应用标识覆盖 SideStore 后成功。本包使用 {core.LOADER_VERSION}，不能保证解决闪退。'
+         f'曾有一台 iPhone 用旧版 iLoader 2.4.1、原 Apple 账户和原应用标识覆盖 SideStore 后成功。本包使用 {core.current_loader_version()}，不能保证解决闪退。'
          '如果 Apple ID 登录时报错，先区分账户、网络、Apple 服务状态和 iLoader 版本问题，并保留具体报错；也可能是 iLoader 需要更新，可查看上方「iLoader 项目」页面的新版本。'),
         '覆盖后重新检查配对并刷新 SideStore，再导入同一游戏 IPA。', (STORE,)),
     'renew': Topic(RENEW, '拔线刷新失败 / 签名已过期',
@@ -247,7 +247,7 @@ class DiagnosticsWindow:
         header.pack(fill='x')
         tk.Label(header, text='安装诊断', bg=NAVY, fg='white',
                  font=('Microsoft YaHei UI', 17, 'bold')).pack(side='left')
-        tk.Label(header, text=f'{core.CREDITS}   ·   iLoader {core.LOADER_VERSION}', bg=NAVY, fg='#a9d6d3',
+        tk.Label(header, text=f'{core.CREDITS}   ·   iLoader {core.current_loader_version()}', bg=NAVY, fg='#a9d6d3',
                  font=('Microsoft YaHei UI', 9)).pack(side='right')
         frame = ttk.Frame(self.window, padding=(18, 14, 18, 14), style='Diag.TFrame')
         frame.pack(fill='both', expand=True)

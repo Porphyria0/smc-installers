@@ -55,6 +55,19 @@ def load_manifest():
     return json.loads((resource_root() / 'manifest.json').read_text(encoding='utf-8'))
 
 
+def current_loader_version():
+    """iLoader version currently installed in tools/ (may differ from the build pin)."""
+    try:
+        tools = load_manifest().get('tools', {})
+        for key in ('iloader', 'iloader_runtime'):
+            version = str(tools.get(key, {}).get('version') or '').strip()
+            if version:
+                return version
+    except Exception:
+        pass
+    return LOADER_VERSION
+
+
 def compact_package():
     return (package_root() / '小更新使用说明.txt').is_file()
 

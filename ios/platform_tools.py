@@ -59,7 +59,7 @@ def launch_loader(context, temp_parent=None, *, ipa_bytes=None):
         try:
             return subprocess.Popen([str(path)], cwd=path.parent, shell=False)
         except OSError:
-            raise core.SetupError('无法打开随包 iLoader '+core.LOADER_VERSION+'。请先关闭旧版，检查 WebView2 和运行库，再看「安装诊断」。') from None
+            raise core.SetupError('无法打开随包 iLoader '+core.current_loader_version()+'。请先关闭旧版，检查 WebView2 和运行库，再看「安装诊断」。') from None
 
     temp = loader_temp_directory(temp_parent, ipa_bytes)
     started = False

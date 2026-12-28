@@ -11,6 +11,7 @@ import tkinter as tk
 from tkinter import ttk
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+import zipfile
 
 import core
 import device
@@ -18,6 +19,7 @@ import diagnostics
 import guided
 import onboarding
 import platform_tools
+import updater
 import workflow
 
 
@@ -454,6 +456,181 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(backups[0].read_bytes(), old)
 
 
+class UpdateChannelTests(unittest.TestCase):
+    """GitHub update channel for the installer package and the bundled iLoader."""
+
+    def test_version_compare(self):
+        self.assertTrue(updater.is_newer('2.4.9', '2.4.8'))
+        self.assertTrue(updater.is_newer('v0.4.4', '0.4.3'))
+        self.assertFalse(updater.is_newer('2.4.8', '2.4.8'))
+        self.assertFalse(updater.is_newer('2.4.7', '2.4.8'))
+        self.assertGreater(updater.parse_version('2.4.10'), updater.parse_version('2.4.9'))
+        self.assertEqual(updater.parse_version('v2.4.8'), updater.parse_version('2.4.8'))
+
+    def test_check_iloader_update_reports_new_release(self):
+        payload = {
+            'tag_name': 'v2.4.9',
+            'body': 'fixes',
+            'html_url': 'https://github.com/nab138/iloader/releases/tag/v2.4.9',
+            'published_at': '2026-12-28T00:00:00Z',
+            'assets': [
+                {'name': 'iloader-windows-x64.exe', 'size': 11, 'browser_download_url': 'https://x/setup.exe', 'url': '', 'digest': 'sha256:' + 'a' * 64},
+                {'name': 'iloader-windows-x64.msi', 'size': 12, 'browser_download_url': 'https://x/p.msi', 'url': '', 'digest': 'sha256:' + 'b' * 64},
+            ],
+        }
+        with patch.object(updater, '_request_json', return_value=payload), \
+             patch.object(core, 'current_loader_version', return_value='2.4.8'):
+            info = updater.check_iloader_update()
+        self.assertTrue(info['available'])
+        self.assertEqual(info['latest'], '2.4.9')
+        self.assertTrue(info['ready'])
+        self.assertIsNotNone(info['setup'])
+        self.assertIsNotNone(info['msi'])
+
+    def test_check_iloader_update_reports_up_to_date(self):
+        payload = {
+            'tag_name': 'v2.4.8', 'body': '', 'html_url': 'https://x', 'published_at': '',
+            'assets': [{'name': 'iloader-windows-x64.exe', 'size': 11,
+                        'browser_download_url': 'https://x/setup.exe', 'url': '', 'digest': ''}],
+        }
+        with patch.object(updater, '_request_json', return_value=payload), \
+             patch.object(core, 'current_loader_version', return_value='2.4.8'):
+            info = updater.check_iloader_update()
+        self.assertFalse(info['available'])
+        self.assertEqual(info['latest'], '2.4.8')
+
+    def test_check_app_update_finds_update_zip(self):
+        payload = {
+            'tag_name': 'v0.4.4', 'body': 'ui', 'html_url': 'https://x', 'published_at': '',
+            'assets': [
+                {'name': 'notes.txt', 'size': 1, 'browser_download_url': 'https://x/n', 'url': '', 'digest': ''},
+                {'name': 'Crow-iOS-update-0.4.4.zip', 'size': 99, 'browser_download_url': 'https://x/u.zip',
+                 'url': '', 'digest': 'sha256:' + 'c' * 64},
+            ],
+        }
+        with patch.object(updater, '_request_json', return_value=payload):
+            info = updater.check_app_update()
+        self.assertTrue(info['available'])
+        self.assertEqual(info['bundle']['name'], 'Crow-iOS-update-0.4.4.zip')
+
+    def test_check_app_update_requires_bundle(self):
+        payload = {'tag_name': 'v0.4.4', 'body': '', 'html_url': '', 'published_at': '',
+                   'assets': [{'name': 'notes.txt', 'size': 1, 'browser_download_url': 'https://x/n', 'url': '', 'digest': ''}]}
+        with patch.object(updater, '_request_json', return_value=payload):
+            info = updater.check_app_update()
+        self.assertFalse(info['available'])
+
+    def test_check_all_updates_reports_each_channel(self):
+        app = {'kind': 'app', 'current': '0.4.3', 'latest': '0.4.4', 'available': True, 'ready': True}
+        with patch.object(updater, 'check_app_update', return_value=app), \
+             patch.object(updater, 'check_iloader_update',
+                          side_effect=updater.UpdateError('no network')):
+            result = updater.check_all_updates()
+        self.assertTrue(result['any_available'])
+        self.assertTrue(result['app']['available'])
+        self.assertFalse(result['iloader']['available'])
+        self.assertTrue(result['errors'])
+
+    def test_apply_iloader_update_replaces_tools_and_manifest(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            tools = root / 'tools'
+            tools.mkdir(parents=True)
+            (tools / updater.ILOADER_SETUP_NAME).write_bytes(b'old-setup')
+            (tools / updater.ILOADER_RUNTIME_NAME).write_bytes(b'old-runtime')
+            manifest = root / 'manifest.json'
+            manifest.write_text(json.dumps({'tools': {'iloader': {'version': '2.4.8', 'name': updater.ILOADER_SETUP_NAME}}}), encoding='utf-8')
+            # resource_root() points at the frozen bundle; make it see the same manifest
+            staging = root / 'staging'
+            staging.mkdir()
+            setup_bytes = b'new-setup-bytes'
+            runtime_bytes = b'new-runtime-bytes'
+            info = {
+                'ready': True, 'latest': '2.4.9',
+                'setup': {'url': 'https://x/setup.exe', 'size': len(setup_bytes), 'digest': 'sha256:' + hashlib.sha256(setup_bytes).hexdigest()},
+                'msi': {'url': 'https://x/p.msi', 'size': 0, 'digest': ''},
+            }
+            def fake_download(url, dest, **kwargs):
+                dest = Path(dest)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                payload = setup_bytes if url.endswith('.exe') else b'msi-bytes'
+                dest.write_bytes(payload)
+                return {'path': str(dest), 'bytes': len(payload), 'sha256': hashlib.sha256(payload).hexdigest()}
+            with patch.object(core, 'package_root', return_value=root), \
+                 patch.object(core, 'resource_root', return_value=root), \
+                 patch.object(updater, '_download', side_effect=fake_download), \
+                 patch.object(updater, '_extract_iloader_runtime', return_value=None):
+                # no runtime extract: only the setup is replaced
+                summary = updater.apply_iloader_update(info, log=lambda _t: None)
+            self.assertEqual(summary['version'], '2.4.9')
+            self.assertIn(updater.ILOADER_SETUP_NAME, summary['replaced'])
+            self.assertEqual((tools / updater.ILOADER_SETUP_NAME).read_bytes(), setup_bytes)
+            self.assertEqual((tools / updater.ILOADER_RUNTIME_NAME).read_bytes(), b'old-runtime')
+            self.assertFalse(summary['runtime_updated'])
+            data = json.loads(manifest.read_text(encoding='utf-8'))
+            self.assertEqual(data['tools']['iloader']['version'], '2.4.9')
+
+    def test_apply_app_update_replaces_package_and_keeps_game_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'game-files').mkdir()
+            (root / 'game-files' / 'SMC-Crow-Offline-SideStore.ipa').write_bytes(b'game')
+            (root / 'Crow-iOS-Installer.exe').write_bytes(b'old-exe')
+            (root / 'docs').mkdir()
+            (root / 'docs' / '从这里开始.txt').write_text('old', encoding='utf-8')
+            # build a fake update zip
+            import io
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, 'w') as zf:
+                zf.writestr('update.json', json.dumps({'replace': ['Crow-iOS-Installer.exe', 'docs']}))
+                zf.writestr('Crow-iOS-Installer.exe', b'new-exe')
+                zf.writestr('docs/从这里开始.txt', 'new')
+                zf.writestr('game-files/SMC-Crow-Offline-SideStore.ipa', b'EVIL')
+            payload = buf.getvalue()
+            asset = {'name': 'Crow-iOS-update-0.4.4.zip', 'size': len(payload),
+                     'url': 'https://x/u.zip', 'digest': 'sha256:' + hashlib.sha256(payload).hexdigest()}
+            info = {'kind': 'app', 'latest': '0.4.4', 'bundle': asset}
+            def fake_download(url, dest, **kw):
+                dest = Path(dest); dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(payload)
+                return {'path': str(dest), 'bytes': len(payload), 'sha256': hashlib.sha256(payload).hexdigest()}
+            with patch.object(core, 'package_root', return_value=root), \
+                 patch.object(updater, '_download', side_effect=fake_download):
+                summary = updater.apply_app_update(info, log=lambda _t: None)
+            self.assertTrue(summary['restart_required'])
+            self.assertEqual((root / 'Crow-iOS-Installer.exe').read_bytes(), b'new-exe')
+            self.assertEqual((root / 'docs' / '从这里开始.txt').read_text(encoding='utf-8'), 'new')
+            # game payload must stay untouched even if the zip contains a copy
+            self.assertEqual((root / 'game-files' / 'SMC-Crow-Offline-SideStore.ipa').read_bytes(), b'game')
+            self.assertTrue(Path(summary['backup']).is_dir())
+
+    def test_update_dialog_lists_both_channels(self):
+        import guided
+        root = tk.Tk()
+        try:
+            root.geometry('900x620+20+20')
+            app = guided.Guide(root, auto_probe=False, show_first_run=False, auto_update=False)
+            app._update_state = {
+                'any_available': True, 'errors': [],
+                'app': {'kind': 'app', 'current': '0.4.3', 'latest': '0.4.4', 'available': True, 'ready': True, 'notes': 'ui', 'release_url': 'https://x'},
+                'iloader': {'kind': 'iloader', 'current': '2.4.8', 'latest': '2.4.8', 'available': False, 'ready': True, 'notes': ''},
+            }
+            dlg = guided.UpdateDialog(app)
+            dlg.window.attributes('-alpha', 0.0)
+            for _ in range(12):
+                root.update()
+                time.sleep(0.01)
+            texts = [c.cget('text') for f in dlg.row_frames.values() for c in f.winfo_children() if isinstance(c, tk.Label)]
+            joined = ' '.join(texts)
+            self.assertIn('安装器本体', joined)
+            self.assertIn('iLoader', joined)
+            self.assertTrue(dlg.apply_btn.instate(['!disabled']))
+            dlg.close()
+            root.update()
+        finally:
+            root.destroy()
+
+
 def check_layout():
     """Inspect Tk's own widget rectangles and callbacks. No USB operations, installs or browser."""
     root=tk.Tk()
@@ -461,7 +638,7 @@ def check_layout():
     counts=[]
     try:
         root.attributes('-alpha',0.0)
-        app=guided.Guide(root,auto_probe=False,show_first_run=False)
+        app=guided.Guide(root,auto_probe=False,show_first_run=False,auto_update=False)
         root.report_callback_exception=lambda typ,err,tb:errors.append(typ.__name__)
 
         def visible(widget,stage):
@@ -528,7 +705,7 @@ def check_account():
     app=None; dialog=None; created=[]
     try:
         root.geometry('1000x680+40+40')
-        app=guided.Guide(root,auto_probe=False,show_first_run=False)
+        app=guided.Guide(root,auto_probe=False,show_first_run=False,auto_update=False)
         app.private=temp
         root.report_callback_exception=lambda typ,err,tb:errors.append(typ.__name__+': '+str(err))
         old_content=b'{"username":"old-account","token":"old-token","udid":"0000"}'
@@ -681,7 +858,7 @@ def check_transition():
     app=None
     try:
         root.geometry('960x640+40+40')
-        app=guided.Guide(root,auto_probe=False,show_first_run=False)
+        app=guided.Guide(root,auto_probe=False,show_first_run=False,auto_update=False)
         app.private=temp
         root.report_callback_exception=lambda typ,err,tb:errors.append(typ.__name__+': '+str(err))
 
@@ -826,7 +1003,7 @@ def check_device():
         root.geometry('900x610+40+40')
         root.attributes('-topmost', True)
         root.lift()
-        app = guided.Guide(root, auto_probe=True)
+        app = guided.Guide(root, auto_probe=True, show_first_run=False, auto_update=False)
         app.private = temp
         root.report_callback_exception = lambda typ, err, tb: errors.append(typ.__name__ + ': ' + str(err))
 
@@ -1065,3 +1242,70 @@ def check_first_run():
         try: root.destroy()
         except Exception: pass
         shutil.rmtree(temp, ignore_errors=True)
+
+
+def check_updates():
+    """Exercise the GitHub update dialog with mocked release data. No real network."""
+    root = tk.Tk()
+    errors = []
+    try:
+        root.geometry('900x620+20+20')
+        app = guided.Guide(root, auto_probe=False, show_first_run=False, auto_update=False)
+        root.report_callback_exception = lambda typ, err, tb: errors.append(typ.__name__)
+        fake = {
+            'checked_at': '2026-12-28 00:00:00', 'any_available': True, 'errors': [],
+            'app': {'kind': 'app', 'title': '安装器本体', 'current': '0.4.3', 'latest': '0.4.4',
+                    'available': True, 'ready': True, 'notes': 'ui fixes', 'release_url': 'https://github.com/zzzcbz/smc-installers/releases/tag/v0.4.4'},
+            'iloader': {'kind': 'iloader', 'title': 'iLoader', 'current': '2.4.8', 'latest': '2.4.8',
+                        'available': False, 'ready': True, 'notes': '', 'release_url': 'https://github.com/nab138/iloader/releases'},
+        }
+        with patch.object(guided, 'UpdateDialog') as _mock:
+            pass
+        app._update_state = fake
+        dlg = guided.UpdateDialog(app)
+        dlg.window.attributes('-alpha', 0.0)
+
+        def pump(ms):
+            end = time.time() + ms / 1000.0
+            while time.time() < end:
+                root.update(); time.sleep(0.005)
+        pump(180)
+        texts = [c.cget('text') for f in dlg.row_frames.values() for c in f.winfo_children() if isinstance(c, tk.Label)]
+        joined = ' '.join(texts)
+        if '安装器本体' not in joined:
+            errors.append('no-app-row')
+        if 'iLoader' not in joined:
+            errors.append('no-loader-row')
+        if '0.4.4' not in joined:
+            errors.append('no-latest-version')
+        if dlg.apply_btn.instate(['disabled']):
+            errors.append('apply-not-enabled')
+        # a mocked check must flip rows to up-to-date
+        payload = {
+            'checked_at': '2026-12-28 00:00:01', 'any_available': False, 'errors': [],
+            'app': {'kind': 'app', 'current': '0.4.4', 'latest': '0.4.4', 'available': False, 'ready': True, 'notes': ''},
+            'iloader': {'kind': 'iloader', 'current': '2.4.9', 'latest': '2.4.9', 'available': False, 'ready': True, 'notes': ''},
+        }
+        with patch.object(dlg.updater, 'check_all_updates', return_value=payload):
+            dlg.check()
+            end = time.time() + 4
+            while time.time() < end and dlg.pending:
+                root.update(); time.sleep(0.01)
+        pump(120)
+        if dlg.pending:
+            errors.append('check:timeout')
+        if dlg.apply_btn.instate(['!disabled']):
+            errors.append('apply-still-enabled')
+        if '最新' not in dlg.message_var.get():
+            errors.append('no-up-to-date-message:' + dlg.message_var.get()[:40])
+        dlg.close()
+        pump(80)
+        return {'passed': not errors, 'update_errors': errors[:24],
+                'channels_tested': ['app', 'iloader'],
+                'rows_rendered': 2, 'mocked_check': True,
+                'device_operations': 0, 'network_operations': 0}
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass

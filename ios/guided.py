@@ -71,7 +71,7 @@ STORE_INSTALL_HELP=(
     'SideStore 导入时需要额外空间；剩余储存空间也不能说明运行内存够用。\n'
     '在 SideStore → Settings → TECHY THINGS → Storage Explorer 查看占用，保留现有游戏和配对文件。\n'
     'Clear Data Cache… 会清除临时文件以及已卸载应用的备份。\n\n'
-    '仍然闪退时，备份后可尝试用随包的 iLoader '+core.LOADER_VERSION+'、同一 Apple 账户覆盖安装随包的 SideStore，'
+    '仍然闪退时，备份后可尝试用随包的 iLoader '+core.current_loader_version()+'、同一 Apple 账户覆盖安装随包的 SideStore，'
     '保持原有应用标识，再检查配对和刷新并重试同一个游戏 IPA。'
     '旧版 iLoader 2.4.1 曾在一台 iPhone 上解决过大包闪退，效果因设备而异。'
 )
@@ -225,7 +225,7 @@ def window_style(root):
 
 
 class Guide:
-    def __init__(self,root,auto_probe=True,show_first_run=True):
+    def __init__(self,root,auto_probe=True,show_first_run=True,auto_update=True):
         self.root=root
         root.title(f'乌鸦服 · iPhone / iPad 安装向导 {core.VERSION} · 原创 {core.ORIGINAL_AUTHOR} · 修改 {core.MODIFIERS}')
         window_style(root)
@@ -297,6 +297,9 @@ class Guide:
         self._account_dialog=None
         self._account_dialog_open=False
         self._auto_probe_enabled=bool(auto_probe)
+        self._auto_update_enabled=bool(auto_update)
+        self._update_dialog=None
+        self._update_state=None
         self.device_state={'state':'probing'}
         self.device_window=None
         self.device_canvas=None
@@ -315,6 +318,7 @@ class Guide:
         self.intro()
         self.root.after(420,self._enable_transitions)
         if self._auto_probe_enabled:self._schedule_device_tick(450)
+        if self._auto_update_enabled:self.root.after(2600,self._auto_check_updates)
         if self._show_first_run_enabled and not getattr(self,'intro_seen',False):
             self.root.after(480,self._maybe_show_first_run)
 
@@ -326,7 +330,7 @@ class Guide:
                  font=('Microsoft YaHei UI',15,'bold')).pack(anchor='w')
         edition='小更新' if self.compact else '完整版'
         self.subtitle=tk.Label(left,
-            text=f'{edition} {core.VERSION}   ·   iLoader {core.LOADER_VERSION}   ·   原创 {core.ORIGINAL_AUTHOR}   ·   修改 {core.MODIFIERS}',
+            text=f'{edition} {core.VERSION}   ·   iLoader {core.current_loader_version()}   ·   原创 {core.ORIGINAL_AUTHOR}   ·   修改 {core.MODIFIERS}',
             bg=NAVY,fg='#8fb7c9',font=('Microsoft YaHei UI',9))
         self.subtitle.pack(anchor='w',pady=(2,0))
         tools=tk.Frame(header,bg=NAVY);tools.pack(side='right',anchor='e')
@@ -582,7 +586,7 @@ class Guide:
                            anchor='w',fill='#6fd7ea',font=(Y,9))
         # right side: chips + credits + links
         rx=W-18
-        for text,color in (('v0.4.3','#7e95ab'),('iLoader '+core.LOADER_VERSION,CYAN),('修订版 r11',ORANGE_HOT)):
+        for text,color in (('v0.4.3','#7e95ab'),('iLoader '+core.current_loader_version(),CYAN),('修订版 r12',ORANGE_HOT)):
             tid=canvas.create_text(rx-10,19,text=text,anchor='e',fill=color,font=(L,9,'bold'))
             bb=canvas.bbox(tid);left=bb[0]-10
             poly=canvas.create_polygon(self._chamfer(left,10,rx,29,4),fill='#16283a',outline=color,width=1)
@@ -590,7 +594,8 @@ class Guide:
         canvas.create_text(W-18,41,text=f'原创 {core.ORIGINAL_AUTHOR}  //  修改 {core.MODIFIERS}',anchor='e',
                            fill=GOLD,font=(Y,9,'bold'))
         lx=W-18
-        for text,tag in (('B 站与充电','link_bili'),('全能签与账号指南','link_book'),('切换背景','link_bg'),('使用说明','link_manual')):
+        for text,tag in (('B 站与充电','link_bili'),('全能签与账号指南','link_book'),('切换背景','link_bg'),
+                         ('检查更新','link_update'),('使用说明','link_manual')):
             item=canvas.create_text(lx,61,text=text,anchor='e',fill='#7fd8ea',font=(Y,9),tags=(tag,))
             bb=canvas.bbox(item);lx=bb[0]-14
             panels[tag]=(item,{'fill':'#7fd8ea'},{'fill':'#ffffff'})
@@ -600,7 +605,7 @@ class Guide:
         canvas.create_polygon(self._chamfer(14,ay+10,48,ay+ah-10,6),fill='#1b1209',outline='#7a3f0c')
         canvas.create_text(31,ay+ah/2,text='01',fill=ORANGE_HOT,font=(L,14,'bold'),tags=('act_primary',))
         canvas.create_text(62,ay+13,text='用 iLoader 安装游戏',anchor='w',fill='#170f06',font=(Y,13,'bold'),tags=('act_primary',))
-        canvas.create_text(63,ay+34,text='PRIMARY  //  首次安装 / 电脑续签 · 自动打开随包 iLoader '+core.LOADER_VERSION,
+        canvas.create_text(63,ay+34,text='PRIMARY  //  首次安装 / 电脑续签 · 自动打开随包 iLoader '+core.current_loader_version(),
                            anchor='w',fill='#43290c',font=(Y,9,'bold'),tags=('act_primary',))
         bx0,bx1=W-146,W-12;by0,by1=ay+10,ay+ah-10
         canvas.create_polygon(self._chamfer(bx0,by0,bx1,by1,7),fill='#141c28',outline=GOLD,width=1,tags=('act_primary',))
@@ -1447,6 +1452,7 @@ class Guide:
             'link_manual':self.user_manual,
             'link_book':lambda:self.show_book('sign'),
             'link_bg':self.transition_settings,
+            'link_update':self.show_update_dialog,
             'link_bili':self.creator_support,
         }
         self._home_bind()
@@ -1633,14 +1639,14 @@ class Guide:
 
     def loader_launched(self):
         log=getattr(self,'log',None)
-        if log is not None:self.append(f'iLoader {core.LOADER_VERSION} 已启动')
-        self.show_notice(f'iLoader {core.LOADER_VERSION} 已打开。'+ILOADER_LOGIN_TIP)
+        if log is not None:self.append(f'iLoader {core.current_loader_version()} 已启动')
+        self.show_notice(f'iLoader {core.current_loader_version()} 已打开。'+ILOADER_LOGIN_TIP)
 
     def open_loader(self,ipa=None):
         context=self.context()
         if self.loader_temp_parent is None:
             if self.loader_process is not None and self.loader_process.poll() is None:
-                self.status.set(f'iLoader {core.LOADER_VERSION} 已打开，请切回已有窗口。')
+                self.status.set(f'iLoader {core.current_loader_version()} 已打开，请切回已有窗口。')
                 self.loader_launched()
                 return
             self.loader_process=platform_tools.launch_loader(context)
@@ -1683,7 +1689,7 @@ class Guide:
             return ipa
         def ready(ipa):
             existing=bool(self.session.game)
-            self.screen('sign','电脑续签  /  用 iLoader '+core.LOADER_VERSION+' 覆盖安装' if renewing else '3 / 6  在 iLoader '+core.LOADER_VERSION+' 中安装游戏',
+            self.screen('sign','电脑续签  /  用 iLoader '+core.current_loader_version()+' 覆盖安装' if renewing else '3 / 6  在 iLoader '+core.current_loader_version()+' 中安装游戏',
                         ('① 在 iLoader 登录原苹果账户，完成验证。选择同一台设备。\n' if existing else
                          '① 在 iLoader 亲自登录自己的苹果账户，完成验证。选择同一台设备。\n')+
                         '② 点「导入安装包（Import IPA）」，在文件名框按 Ctrl+V 粘贴路径，再点打开。\n'
@@ -1804,7 +1810,7 @@ class Guide:
         path=core.verified_tool(self.context(),'sidestore')
         expected_store=self.session.store if repair else ''
         self.screen('store_install','续签 1 / 6  '+('覆盖修复 SideStore' if repair else '安装随包的 SideStore'),
-                    ('用随包的 iLoader '+core.LOADER_VERSION+' 和同一 Apple 账户，保持原有应用标识覆盖 SideStore。\n'
+                    ('用随包的 iLoader '+core.current_loader_version()+' 和同一 Apple 账户，保持原有应用标识覆盖 SideStore。\n'
                      '保留当前游戏及配对文件。等 iLoader 明确显示安装成功，再检查配对并重新测试刷新。\n' if repair else
                      '安装文件已经带在包里，不用从 GitHub 下载。\n'
                      '点下面按钮打开 iLoader，再用同一个 Apple 账户导入本地 IPA。\n')+
@@ -1956,8 +1962,66 @@ class Guide:
             webbrowser.open(path.as_uri())
         return True
 
+    # ---------- GitHub update channel (app + iLoader) ----------
+    def show_update_dialog(self):
+        if getattr(self,'_transition_active',False):
+            self.root.after(520,self.show_update_dialog);return
+        win=getattr(self,'_update_dialog',None)
+        if win is not None and win.window.winfo_exists():
+            win.window.lift();win.refresh();return
+        self._update_dialog=UpdateDialog(self)
+
+    def _auto_check_updates(self):
+        if not getattr(self,'_auto_update_enabled',False):return
+        def work():
+            import updater
+            return updater.check_all_updates()
+        def done(result):
+            self._update_state=result
+            available=[]
+            app=result.get('app') or {}
+            loader=result.get('iloader') or {}
+            if app.get('available'):
+                available.append(f"安装器 {app.get('current')} → {app.get('latest')}")
+            if loader.get('available'):
+                available.append(f"iLoader {loader.get('current')} → {loader.get('latest')}")
+            if available:
+                self.show_notice('发现新版本：' + '；'.join(available) + '。点右上角「检查更新」下载并安装。')
+            elif result.get('errors'):
+                # silent on auto-check network problems; the manual dialog will explain
+                pass
+        def failed(_exc):
+            pass
+        self._run_background(work, done, failed)
+
+    def _run_background(self, work, on_ok, on_error=None):
+        """Run work() off-thread with GC disabled, marshal the result back onto Tk."""
+        out=queue.Queue()
+        def guarded():
+            import gc
+            enabled=gc.isenabled();gc.disable()
+            try:
+                value=work()
+            except Exception as exc:
+                out.put(('error',exc))
+            else:
+                out.put(('ok',value))
+            finally:
+                if enabled:gc.enable()
+        threading.Thread(target=guarded,daemon=True).start()
+        def pump():
+            try:
+                status,value=out.get_nowait()
+            except queue.Empty:
+                self.root.after(120,pump);return
+            if status=='ok':
+                if on_ok: on_ok(value)
+            else:
+                if on_error: on_error(value)
+        self.root.after(120,pump)
+
     def support_report(self):
-        value={'版本':core.VERSION,'iLoader':core.LOADER_VERSION,'原创':core.ORIGINAL_AUTHOR,'修改':core.MODIFIERS,
+        value={'版本':core.VERSION,'iLoader':core.current_loader_version(),'原创':core.ORIGINAL_AUTHOR,'修改':core.MODIFIERS,
                '当前步骤':self.stage,'错误代号':self.last_error['kind'] if self.last_error else '无',
                '文件已校验':self.session.files_ready,'已选择设备':bool(self.session.serial),
                '游戏安装已验证':self.session.installation_verified,'资源已导入':self.session.resources_completed,
@@ -2838,6 +2902,264 @@ class DeviceDetailsWindow:
             pass
 
 
+class UpdateDialog:
+    """Check GitHub for installer / iLoader updates, download and replace local files."""
+    BG='#edf3f7'
+    CARD='#ffffff'
+    BORDER='#d5e2eb'
+    INK='#16324a'
+    BODY='#3f5d76'
+    NAVY='#102a43'
+    DANGER='#a33a2c'
+    OK='#0b6b55'
+
+    def __init__(self, guide):
+        import updater
+        self.updater=updater
+        self.guide=guide
+        self.pending=False
+        self.busy_action=''
+        self.result=guide._update_state
+        self.window=tk.Toplevel(guide.root)
+        win=self.window
+        win.title('检查更新 · 安装器与 iLoader')
+        win.configure(bg=self.BG)
+        win.geometry('880x560')
+        win.minsize(760,480)
+        try:
+            win.transient(guide.root)
+        except tk.TclError:
+            pass
+        header=tk.Frame(win,bg=self.NAVY,padx=18,pady=10)
+        header.pack(fill='x')
+        tk.Label(header,text='▍检查更新',bg=self.NAVY,fg='white',
+                 font=('Microsoft YaHei UI',15,'bold')).pack(side='left')
+        tk.Label(header,text=core.CREDITS,bg=self.NAVY,fg='#ffd9a8',
+                 font=('Microsoft YaHei UI',9,'bold')).pack(side='right')
+        bottom=tk.Frame(win,bg=self.BG,padx=16,pady=10)
+        bottom.pack(side='bottom',fill='x')
+        self.check_btn=ttk.Button(bottom,text='检查更新',command=self.check,style='AcctSoft.TButton')
+        self.check_btn.pack(side='left')
+        self.apply_btn=ttk.Button(bottom,text='下载并安装更新',command=self.apply,style='AcctPrimary.TButton')
+        self.apply_btn.pack(side='left',padx=(8,0))
+        self.close_btn=ttk.Button(bottom,text='关闭',command=self.close,style='Acct.TButton')
+        self.close_btn.pack(side='right')
+        tk.Label(bottom,text='更新只替换安装器与 iLoader 工具，不会动 game-files 里的游戏和资源。',
+                 bg=self.BG,fg='#5b7388',font=('Microsoft YaHei UI',9)).pack(side='right',padx=(0,10))
+        body=tk.Frame(win,bg=self.BG,padx=16,pady=10)
+        body.pack(fill='both',expand=True)
+
+        self.row_frames={}
+        for key in ('app','iloader'):
+            frame=tk.Frame(body,bg=self.CARD,highlightthickness=1,highlightbackground=self.BORDER,padx=14,pady=10)
+            frame.pack(fill='x',pady=(0,8))
+            self.row_frames[key]=frame
+        self.message_var=tk.StringVar(value='点「检查更新」查询 GitHub 上的安装器本体和 iLoader 新版本。')
+        self.message=tk.Label(body,textvariable=self.message_var,bg=self.CARD,fg=self.BODY,
+                              justify='left',anchor='nw',font=('Microsoft YaHei UI',10),wraplength=820)
+        self.message.pack(fill='both',expand=True)
+        self.progress=ttk.Progressbar(body,maximum=1)
+        self.progress.pack(fill='x',pady=(8,0))
+
+        self._render_rows()
+        win.protocol('WM_DELETE_WINDOW',self.close)
+        win.bind('<Escape>',lambda _e:self.close())
+        self._refresh_controls()
+        win.update_idletasks()
+        win.grab_set()
+        win.focus_set()
+        if self.result:
+            self._render_rows()
+        else:
+            self.check()
+
+    # ----- rendering -----
+    def _render_rows(self):
+        data=self.result or {}
+        for key,title in (('app','安装器本体  //  APP PACKAGE'),('iloader','iLoader  //  LOADER TOOL')):
+            frame=self.row_frames[key]
+            for child in frame.winfo_children():
+                child.destroy()
+            info=data.get(key) or {}
+            tk.Label(frame,text=title,bg=self.CARD,fg=self.BODY,
+                     font=('Microsoft YaHei UI',9,'bold')).pack(anchor='w')
+            current=info.get('current') or ('?' if key=='app' else core.current_loader_version())
+            latest=info.get('latest') or current
+            if info.get('error'):
+                headline=f'当前 {current}   ·   查询失败'
+                color=self.DANGER
+                detail=info.get('error')
+            elif info.get('missing_release'):
+                headline=f'当前 {current}   ·   尚未发布 Release'
+                color=self.BODY
+                detail=info.get('notes') or '这个仓库还没有发布过 Release。'
+            elif info.get('available'):
+                headline=f'当前 {current}   →   可更新到 {latest}'
+                color='#8a5300'
+                detail='在 GitHub 发现新版本。点下方「下载并安装更新」，或打开发布页查看说明。'
+            else:
+                headline=f'当前 {current}   ·   已是最新'
+                color=self.OK
+                detail='已经和 GitHub 上的最新 Release 一致。'
+            tk.Label(frame,text=headline,bg=self.CARD,fg=color,anchor='w',
+                     font=('Microsoft YaHei UI',13,'bold')).pack(anchor='w',pady=(2,2))
+            if info.get('notes'):
+                note=info['notes'].strip().splitlines()
+                preview='\n'.join(note[:4])
+                if len(note)>4:preview+='\n…'
+            else:
+                preview=detail
+            tk.Label(frame,text=preview,bg=self.CARD,fg=self.BODY,justify='left',anchor='w',
+                     font=('Microsoft YaHei UI',9),wraplength=780).pack(anchor='w')
+            if info.get('release_url'):
+                link=tk.Label(frame,text=info['release_url'],bg=self.CARD,fg='#1a6aa8',
+                              cursor='hand2',font=('Microsoft YaHei UI',9,'underline'))
+                link.pack(anchor='w',pady=(2,0))
+                link.bind('<Button-1>',lambda _e,url=info['release_url']:webbrowser.open(url))
+        self._refresh_controls()
+
+    def _refresh_controls(self):
+        try:
+            busy=self.pending
+            self.check_btn.configure(state='disabled' if busy else 'normal',
+                                     text='正在检查…' if busy and self.busy_action=='check' else '检查更新')
+            self.apply_btn.configure(state='disabled' if busy or not self._can_apply() else 'normal')
+            self.close_btn.configure(state='disabled' if busy else 'normal')
+        except tk.TclError:
+            pass
+
+    def _can_apply(self):
+        data=self.result or {}
+        for key in ('app','iloader'):
+            info=data.get(key) or {}
+            if info.get('available') and info.get('ready') is not False and not info.get('error'):
+                return True
+        return False
+
+    # ----- actions -----
+    def check(self):
+        if self.pending:return
+        self.pending=True
+        self.busy_action='check'
+        self.message_var.set('正在查询 GitHub Release，请稍候…')
+        self._refresh_controls()
+        def work():
+            return self.updater.check_all_updates()
+        def ok(result):
+            self.pending=False
+            self.busy_action=''
+            self.result=result
+            self.guide._update_state=result
+            self._render_rows()
+            available=[k for k in ('app','iloader') if (result.get(k) or {}).get('available')]
+            if available:
+                self.message_var.set('发现新版本：' + '、'.join(
+                    {'app':'安装器本体','iloader':'iLoader'}[k] for k in available) + '。点「下载并安装更新」开始下载。')
+                self.message.configure(fg='#8a5300')
+            elif result.get('errors'):
+                self.message_var.set('部分查询失败：' + result['errors'][0])
+                self.message.configure(fg=self.DANGER)
+            elif (result.get('app') or {}).get('missing_release'):
+                self.message_var.set('iLoader 已是最新。安装器本体的更新仓库尚未发布 GitHub Release，暂无可下载的更新包。')
+                self.message.configure(fg=self.BODY)
+            else:
+                self.message_var.set('安装器本体和 iLoader 都已是最新版本。')
+                self.message.configure(fg=self.OK)
+            self._refresh_controls()
+        def bad(exc):
+            self.pending=False
+            self.busy_action=''
+            self.message_var.set('检查更新失败：' + str(exc))
+            self.message.configure(fg=self.DANGER)
+            self._refresh_controls()
+        self.guide._run_background(work, ok, bad)
+
+    def apply(self):
+        if self.pending:return
+        data=self.result or {}
+        targets=[]
+        for key,fn in (('app','安装器本体'),('iloader','iLoader')):
+            info=data.get(key) or {}
+            if info.get('available') and not info.get('error'):
+                targets.append((key,fn,info))
+        if not targets:
+            self.message_var.set('当前没有可安装的更新。');return
+        names='、'.join(f'{fn} {info.get("latest")}' for _k,fn,info in targets)
+        if not messagebox.askyesno('确认下载并安装',
+                f'将从 GitHub 下载并替换：\n· {names}\n\n'
+                '替换范围只含安装器与 iLoader 工具；game-files 里的游戏和资源不会改动。\n'
+                '安装器本体更新后需要重启程序。现在继续吗？',
+                default=messagebox.NO,parent=self.window):
+            return
+        self.pending=True
+        self.busy_action='apply'
+        self.message_var.set('开始下载并安装更新，请保持网络连接…')
+        self.message.configure(fg=self.BODY)
+        self.progress.configure(value=0)
+        self._refresh_controls()
+        results=[]
+        def progress(done,total):
+            try:
+                if total:
+                    self.progress.configure(value=min(1,done/total))
+            except tk.TclError:
+                pass
+        def work():
+            import updater
+            out=[]
+            for key,_fn,info in targets:
+                if key=='iloader':
+                    out.append(updater.apply_iloader_update(info,progress=progress,
+                        log=lambda t:None))
+                else:
+                    out.append(updater.apply_app_update(info,progress=progress,
+                        log=lambda t:None))
+            return out
+        def ok(rows):
+            self.pending=False
+            self.busy_action=''
+            results.clear();results.extend(rows)
+            lines=['更新完成。']
+            for row in rows:
+                if row.get('kind')=='iloader':
+                    lines.append(f"iLoader → {row.get('version')}，已替换：{', '.join(row.get('replaced') or [])}")
+                    if not row.get('runtime_updated'):
+                        lines.append('（运行时未能从 MSI 自动解出，已保留原 iloader-runtime 文件）')
+                else:
+                    lines.append(f"安装器本体 → {row.get('version')}，已替换 {len(row.get('applied') or [])} 项")
+                    lines.append('请点右上角 × 关闭并重新打开安装器，使新版本生效。')
+            self.message_var.set('\n'.join(lines))
+            self.message.configure(fg=self.OK)
+            self.guide.show_notice('更新已安装：' + names + '。请重启安装器使新版本生效。')
+            self._refresh_controls()
+            self.result=None
+            self.guide._update_state=None
+        def bad(exc):
+            self.pending=False
+            self.busy_action=''
+            self.message_var.set('更新失败：' + str(exc))
+            self.message.configure(fg=self.DANGER)
+            self._refresh_controls()
+        self.guide._run_background(work, ok, bad)
+
+    def refresh(self):
+        self._render_rows()
+
+    def close(self):
+        if self.pending:
+            messagebox.showinfo('正在更新','请等下载/安装结束后再关闭本窗口。',parent=self.window)
+            return
+        try:
+            self.window.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.window.destroy()
+        except tk.TclError:
+            pass
+        self.guide._update_dialog=None
+
+
 FIRST_RUN_SECONDS = 5
 
 
@@ -3113,7 +3435,7 @@ def launch_loader_selftest():
     if alive:
         time.sleep(1)
         windows=windows or visible_windows()
-    result={'loader_version':core.LOADER_VERSION,'runtime':runtime.name,
+    result={'loader_version':core.current_loader_version(),'runtime':runtime.name,
             'runtime_bytes':runtime.stat().st_size,'runtime_sha256':digest,
             'process_started':True,'alive_after_wait':alive,'window_detected':bool(windows),
             'pid':process.pid}
@@ -3137,10 +3459,11 @@ def main():
     parser.add_argument('--check-device',action='store_true')
     parser.add_argument('--check-first-run',action='store_true')
     parser.add_argument('--check-account',action='store_true')
+    parser.add_argument('--check-update',action='store_true')
     parser.add_argument('--test-launch-loader',action='store_true')
     parser.add_argument('--result-file',type=Path)
     args=parser.parse_args()
-    if args.self_test or args.audit_files or args.inspect_components or args.inspect_tools or args.check_ui or args.check_transition or args.check_device or args.check_first_run or args.check_account or args.test_launch_loader:
+    if args.self_test or args.audit_files or args.inspect_components or args.inspect_tools or args.check_ui or args.check_transition or args.check_device or args.check_first_run or args.check_account or args.check_update or args.test_launch_loader:
         if args.self_test:
             import guide_tests
             result=guide_tests.run()
@@ -3159,6 +3482,9 @@ def main():
         elif args.check_account:
             from update_tests import check_account
             result=check_account()
+        elif args.check_update:
+            from update_tests import check_updates
+            result=check_updates()
         elif args.test_launch_loader:
             result=launch_loader_selftest()
         elif args.inspect_tools:
@@ -3170,7 +3496,7 @@ def main():
                 components=[platform_tools.verify_component(context,key).name for key in ('apple','webview','vcruntime')]
                 help_text=(core.package_root()/'docs'/'全能签与账号指南.txt').read_text(encoding='utf-8-sig')
                 if help_text!=onboarding.manual_text():raise RuntimeError('GUIDE_MISMATCH')
-                result={'loader_version':core.LOADER_VERSION,'compact':core.compact_package(),'tools':tools,
+                result={'loader_version':core.current_loader_version(),'compact':core.compact_package(),'tools':tools,
                         'components':components,'offline_help_matches_ui':True,'device_operations':0}
         elif args.audit_files:
             from unittest.mock import patch
