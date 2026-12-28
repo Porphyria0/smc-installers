@@ -563,7 +563,7 @@ class Guide:
                            anchor='w',fill='#6fd7ea',font=(Y,9))
         # right side: chips + credits + links
         rx=W-18
-        for text,color in (('v0.4.3','#7e95ab'),('iLoader '+core.LOADER_VERSION,CYAN),('修订版 r9',ORANGE_HOT)):
+        for text,color in (('v0.4.3','#7e95ab'),('iLoader '+core.LOADER_VERSION,CYAN),('修订版 r10',ORANGE_HOT)):
             tid=canvas.create_text(rx-10,19,text=text,anchor='e',fill=color,font=(L,9,'bold'))
             bb=canvas.bbox(tid);left=bb[0]-10
             poly=canvas.create_polygon(self._chamfer(left,10,rx,29,4),fill='#16283a',outline=color,width=1)
@@ -2067,13 +2067,13 @@ class AccountSwitchDialog:
                 extra(frame)
             return btn
         self.export_btn=card(0,'导出当前账号（备份）',
-                             '读取手机上当前游戏的 smc_login.json，保存为 .crows-account 备份文件。以后随时可以导入回来。',
+                             '把手机上当前游戏的 smc_login.json 原样保存到电脑（就是一个 .json 文件，不做任何转换）。以后随时可以导入回来。',
                              '导出当前账号备份…',self.export)
         def undo_extra(frame):
             self.undo_btn=ttk.Button(frame,text='导回切换前的账号',command=self.undo,style='Acct.TButton')
             self.undo_btn.pack(anchor='w',pady=(7,0))
         self.import_btn=card(1,'导入备份（切换账号）',
-                             '选择以前导出的备份文件写入手机，用来切换账号。导入前自动备份当前账号，并支持导回切换前的账号。',
+                             '选择一个 smc_login.json 备份文件（.json）直接写入手机，用来切换账号。导入前自动备份当前账号，并支持导回切换前的账号。',
                              '选择备份并切换账号…',self.import_backup,extra=undo_extra)
 
         res=tk.Frame(body,bg=self.CARD,highlightthickness=1,highlightbackground=self.BORDER,padx=14,pady=8)
@@ -2226,9 +2226,9 @@ class AccountSwitchDialog:
         if not self._allow():
             self._set_message('请先等待主窗口当前步骤结束，再导出账号备份。','warn');return
         suggested='乌鸦服账号备份_'+time.strftime('%Y%m%d-%H%M%S')+device.ACCOUNT_BACKUP_SUFFIX
-        save_options=dict(parent=self.window,title='保存账号备份',
+        save_options=dict(parent=self.window,title='保存账号备份（就是 smc_login.json 文件）',
             defaultextension=device.ACCOUNT_BACKUP_SUFFIX,initialfile=suggested,
-            filetypes=[('乌鸦服账号备份','*'+device.ACCOUNT_BACKUP_SUFFIX),('所有文件','*.*')])
+            filetypes=[('账号备份 smc_login.json','*'+device.ACCOUNT_BACKUP_SUFFIX),('所有文件','*.*')])
         if self.last_export_dir:save_options['initialdir']=self.last_export_dir
         path=filedialog.asksaveasfilename(**save_options)
         if not path:return
@@ -2258,7 +2258,9 @@ class AccountSwitchDialog:
     def _export_done(self,info):
         self.last_export_dir=str(Path(info['path']).parent)
         self._set_message('已导出当前账号备份：\n'+info['path']+
-                          f"\n大小 {info['size']} 字节 · SHA-256 {info['sha256'][:16]}…\n备份文件含登录凭据，请自己妥善保管；换号时点右侧「选择备份并切换账号…」。",'ok')
+                          f"\n大小 {info['size']} 字节 · SHA-256 {info['sha256'][:16]}…\n"
+                          '这个文件就是手机上的 smc_login.json（原样 JSON），含登录凭据，请自己妥善保管。\n'
+                          '换号时点右侧「选择备份并切换账号…」，直接选这个文件即可。','ok')
 
     def _prepare_backup_file(self,file):
         try:
@@ -2276,7 +2278,7 @@ class AccountSwitchDialog:
         try:
             parsed=device.parse_account_backup(raw)
         except core.SetupError as exc:
-            messagebox.showerror('备份文件无法使用',str(exc)+'\n\n请选择由本安装器「导出当前账号备份」生成的 .crows-account 文件。',parent=self.window)
+            messagebox.showerror('备份文件无法使用',str(exc)+'\n\n请选择游戏的 smc_login.json 文件（或安装器导出的 .json 备份），文件内容就是 JSON。',parent=self.window)
             self._set_message(str(exc),'error');return None
         return parsed
 
@@ -2287,26 +2289,24 @@ class AccountSwitchDialog:
             self._set_message('请先检测并选择一个与随包版本匹配、且已开启文件共享的游戏。','warn');return
         if not self._allow():
             self._set_message('请先等待主窗口当前步骤结束，再导入账号备份。','warn');return
-        open_options=dict(parent=self.window,title='选择账号备份文件',
-            filetypes=[('乌鸦服账号备份','*'+device.ACCOUNT_BACKUP_SUFFIX),('所有文件','*.*')])
+        open_options=dict(parent=self.window,title='选择账号备份文件（smc_login.json）',
+            filetypes=[('账号备份 smc_login.json','*'+device.ACCOUNT_BACKUP_SUFFIX),('所有文件','*.*')])
         if self.last_export_dir:open_options['initialdir']=self.last_export_dir
         file=filedialog.askopenfilename(**open_options)
         if not file:return
         parsed=self._prepare_backup_file(file)
         if parsed is None:return
-        lines=['即将把备份写入手机并切换账号。','',
+        lines=['即将把备份文件直接写入手机并切换账号（原样写入，不做任何转换）。','',
                '备份文件：'+Path(file).name,
-               '导出时间：'+(parsed['created_at'] or '未知'),
-               '备注：'+(parsed['note'] or '（无）')]
-        if parsed['game_version']:
-            lines.append(f"备份内游戏版本：{parsed['game_version']}（{parsed['game_build']}）")
-        lines += ['目标游戏：'+row['CFBundleIdentifier'],'',
+               '大小：'+str(parsed['size'])+' 字节',
+               'SHA-256：'+parsed['sha256'][:16]+'…',
+               '目标游戏：'+row['CFBundleIdentifier'],'',
                   '· 会覆盖手机上当前游戏的 smc_login.json；程序会先把当前账号自动备份到电脑。',
                   '· 请先在手机上从多任务界面划掉游戏，并保持解锁、数据线连接稳定。',
                   '· 切换完成后打开游戏核对角色；如果角色不对，可点「导回切换前的账号」。','',
                   '确认现在切换吗？']
         if not messagebox.askyesno('确认切换账号','\n'.join(lines),default=messagebox.NO,parent=self.window):return
-        self._run_import(self.serial,row['CFBundleIdentifier'],parsed['content'],parsed['note'],undo=False)
+        self._run_import(self.serial,row['CFBundleIdentifier'],parsed['content'],Path(file).name,undo=False)
 
     def _run_import(self,serial,bundle,content,note,undo=False):
         def work():

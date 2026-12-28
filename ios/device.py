@@ -1,7 +1,6 @@
 """USB-only device operations, explicitly bound to a selected device and app."""
 from contextlib import asynccontextmanager
 import asyncio
-import base64
 import hashlib
 import json
 from pathlib import Path
@@ -459,12 +458,10 @@ async def backup_account(context, serial, bundle, app, phase):
 
 
 # ---- Explicit account backup export / import (account switching) ----
-# The backup wrapper is a plain JSON file chosen by the user; its content is the exact
-# bytes of smc_login.json, base64 encoded, with size and SHA-256 for integrity checks.
+# The backup file is smc_login.json itself: a plain JSON file, byte-for-byte.
+# No wrapper, no base64, no conversion of any kind.
 ACCOUNT_FILE = '/Documents/smc_login.json'
-ACCOUNT_BACKUP_FORMAT = 'crow-account-backup'
-ACCOUNT_BACKUP_VERSION = 1
-ACCOUNT_BACKUP_SUFFIX = '.crows-account'
+ACCOUNT_BACKUP_SUFFIX = '.json'
 ACCOUNT_BACKUP_MAX_BYTES = 1024 ** 2
 ACCOUNT_BACKUP_FILE_LIMIT = 2 * 1024 ** 2
 
@@ -482,57 +479,23 @@ def _account_content(content):
     return content
 
 
-def build_account_backup(content, *, note='', created_at=None, game_version='', game_build=''):
-    """Wrap raw smc_login.json bytes in a portable, hash-checked backup file."""
-    content = _account_content(content)
-    record = {
-        'format': ACCOUNT_BACKUP_FORMAT,
-        'format_version': ACCOUNT_BACKUP_VERSION,
-        'created_at': created_at or time.strftime('%Y-%m-%d %H:%M:%S'),
-        'game_version': str(game_version or ''),
-        'game_build': str(game_build or ''),
-        'note': ' '.join(str(note or '').split())[:60],
-        'size': len(content),
-        'sha256': account_digest(content),
-        'content_base64': base64.b64encode(content).decode('ascii'),
-    }
-    return (json.dumps(record, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+def build_account_backup(content, **_unused):
+    """Return smc_login.json bytes unchanged (the backup file is the file itself)."""
+    return _account_content(content)
 
 
 def parse_account_backup(raw):
-    """Validate a backup file and return its content and metadata. Never touches a device."""
+    """Validate a plain smc_login.json file and return its exact bytes. Never touches a device."""
     if not isinstance(raw, (bytes, bytearray)) or not raw or len(raw) > ACCOUNT_BACKUP_FILE_LIMIT:
-        raise SetupError('备份文件为空或过大，不是本安装器导出的账号备份。')
+        raise SetupError('备份文件为空或过大，请选择游戏的 smc_login.json 文件。')
+    content = bytes(raw)
     try:
-        data = json.loads(bytes(raw).decode('utf-8-sig'))
+        data = json.loads(content.decode('utf-8-sig'))
     except Exception:
-        raise SetupError('无法读取这个备份文件。请选择由本安装器导出的 .crows-account 文件。') from None
-    if not isinstance(data, dict) or data.get('format') != ACCOUNT_BACKUP_FORMAT:
-        raise SetupError('这不是本安装器导出的账号备份文件。')
-    if data.get('format_version') != ACCOUNT_BACKUP_VERSION:
-        raise SetupError('不支持这个备份文件的版本，请使用当前安装器重新导出。')
-    encoded = data.get('content_base64')
-    if not isinstance(encoded, str) or not encoded:
-        raise SetupError('备份文件缺少账号内容，已拒绝导入。')
-    try:
-        content = base64.b64decode(encoded.encode('ascii'), validate=True)
-    except Exception:
-        raise SetupError('备份文件内容编码无效，已拒绝导入。') from None
-    content = _account_content(content)
-    if data.get('size') != len(content):
-        raise SetupError('备份文件大小校验失败，可能已损坏或被改动，已拒绝导入。')
-    sha = account_digest(content)
-    if not isinstance(data.get('sha256'), str) or data['sha256'].lower() != sha:
-        raise SetupError('备份文件 SHA-256 校验失败，可能已损坏或被改动，已拒绝导入。')
-    return {
-        'content': content,
-        'sha256': sha,
-        'size': len(content),
-        'created_at': str(data.get('created_at') or ''),
-        'note': str(data.get('note') or '')[:60],
-        'game_version': str(data.get('game_version') or ''),
-        'game_build': str(data.get('game_build') or ''),
-    }
+        raise SetupError('这不是有效的 JSON 文件。请直接选择游戏的 smc_login.json 文件，不要选别的文件。') from None
+    if not isinstance(data, (dict, list)) or not data:
+        raise SetupError('这个 JSON 文件里没有账号内容，已拒绝导入。请选择完整的游戏 smc_login.json 文件。')
+    return {'content': content, 'sha256': account_digest(content), 'size': len(content)}
 
 
 async def export_account_from_app(context, app):
@@ -551,10 +514,7 @@ async def export_account_backup(context, serial, bundle, note=''):
         context.check()
         async with await rpc(HouseArrestService.create(client, bundle, documents_only=True)) as app:
             row = await export_account_from_app(context, app)
-    manifest = context.manifest or {}
-    row['backup'] = build_account_backup(
-        row['content'], note=note,
-        game_version=manifest.get('app_version', ''), game_build=manifest.get('app_build', ''))
+    row['backup'] = build_account_backup(row['content'])
     row.update(serial=serial, bundle=bundle)
     return row
 

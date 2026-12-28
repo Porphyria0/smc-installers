@@ -1,6 +1,5 @@
 """Offline tests of the release guide and the two 0.4.3 package layouts."""
 import asyncio
-import base64
 from contextlib import asynccontextmanager
 import hashlib
 import json
@@ -330,43 +329,28 @@ class UpdateTests(unittest.TestCase):
         finally:
             shutil.rmtree(g.private, ignore_errors=True)
 
-    def test_account_backup_wrapper_roundtrip_and_validation(self):
+    def test_account_backup_is_plain_json_passthrough(self):
         content = b'{"username":"player-a","token":"t0ken","udid":"0000"}'
-        raw = device.build_account_backup(content, note='  小号 A  ', created_at='2026-12-28 12:00:00',
-                                          game_version='1.0.18257', game_build='2062603')
+        raw = device.build_account_backup(content, note='ignored', created_at='ignored')
+        self.assertEqual(raw, content)
         parsed = device.parse_account_backup(raw)
         self.assertEqual(parsed['content'], content)
         self.assertEqual(parsed['sha256'], device.account_digest(content))
-        self.assertEqual((parsed['size'], parsed['note'], parsed['game_version'], parsed['game_build']),
-                         (len(content), '小号 A', '1.0.18257', '2062603'))
-        self.assertEqual(parsed['created_at'], '2026-12-28 12:00:00')
-        self.assertEqual(device.parse_account_backup(b'\xef\xbb\xbf' + raw)['content'], content)
-        record = json.loads(raw.decode('utf-8'))
-        self.assertEqual(base64.b64decode(record['content_base64']), content)
-        # tampering / malformed inputs must be rejected
-        bad = []
-        other = json.loads(raw.decode('utf-8')); other['content_base64'] = base64.b64encode(b'other content').decode()
-        bad.append(json.dumps(other).encode())
-        other = json.loads(raw.decode('utf-8')); other['sha256'] = '0' * 64
-        bad.append(json.dumps(other).encode())
-        other = json.loads(raw.decode('utf-8')); other['size'] = len(content) + 1
-        bad.append(json.dumps(other).encode())
-        other = json.loads(raw.decode('utf-8')); other['content_base64'] = '***not-base64***'
-        bad.append(json.dumps(other).encode())
-        other = json.loads(raw.decode('utf-8')); other.pop('content_base64')
-        bad.append(json.dumps(other).encode())
-        other = json.loads(raw.decode('utf-8')); other['format'] = 'something-else'
-        bad.append(json.dumps(other).encode())
-        other = json.loads(raw.decode('utf-8')); other['format_version'] = 99
-        bad.append(json.dumps(other).encode())
-        bad += [b'', b'not-json', b'{}', b'[]' * 4, b'x' * (device.ACCOUNT_BACKUP_FILE_LIMIT + 1)]
+        self.assertEqual(parsed['size'], len(content))
+        # BOM-prefixed JSON is accepted and the exact selected bytes are kept
+        bom = b'\xef\xbb\xbf' + content
+        self.assertEqual(device.parse_account_backup(bom)['content'], bom)
+        # a richer login file is still passed through untouched
+        rich = b'{\n  "username": "player-a",\n  "token": "t0ken",\n  "udid": "0000"\n}\n'
+        self.assertEqual(device.parse_account_backup(rich)['content'], rich)
+        # malformed / empty / non-JSON inputs are rejected before any device write
+        bad = [b'', b'not-json', b'{}', b'[]' * 4, b'null', b'123', b'"just-a-string"',
+               b'x' * (device.ACCOUNT_BACKUP_FILE_LIMIT + 1)]
         for sample in bad:
             with self.subTest(sample=sample[:24]), self.assertRaises(core.SetupError):
                 device.parse_account_backup(sample)
         with self.assertRaises(core.SetupError):
             device.build_account_backup(b'')
-        note = device.parse_account_backup(device.build_account_backup(content, note='x' * 200))['note']
-        self.assertEqual(len(note), 60)
 
     def test_account_export_requires_unambiguous_login_file(self):
         from tests import FakeAfc
@@ -595,11 +579,10 @@ def check_account():
         export_info={}
         async def fake_export(context,serial,bundle,note=''):
             export_info.update(serial=serial,bundle=bundle)
-            backup=device.build_account_backup(old_content,note='',created_at='2026-12-28 12:00:00',
-                                               game_version='1.0.18257',game_build='2062603')
+            backup=device.build_account_backup(old_content)
             return {'content':old_content,'size':len(old_content),'sha256':device.account_digest(old_content),'backup':backup,
                     'serial':serial,'bundle':bundle}
-        save_path=temp/'我的账号备份.crows-account'
+        save_path=temp/'我的账号备份.json'
         with patch.object(device,'export_account_backup',new=fake_export), \
              patch.object(guided.filedialog,'asksaveasfilename',return_value=str(save_path)):
             dialog.export()
@@ -609,12 +592,11 @@ def check_account():
         else:
             parsed=device.parse_account_backup(save_path.read_bytes())
             if parsed['content']!=old_content:errors.append('export:content-changed')
-            if parsed['game_version']!='1.0.18257':errors.append('export:version-meta')
+            if save_path.read_bytes()!=old_content:errors.append('export:not-plain-json')
         if '已导出当前账号备份' not in dialog.message_var.get():errors.append('export:no-success-message')
 
-        imported=temp/'另一个账号.crows-account'
-        imported.write_bytes(device.build_account_backup(new_content,note='小号 B',created_at='2026-12-28 12:05:00',
-                                                         game_version='1.0.18257',game_build='2062603'))
+        imported=temp/'另一个账号.json'
+        imported.write_bytes(new_content)
         import_calls=[]
         async def fake_import(context,serial,bundle,content,note=''):
             import_calls.append((serial,bundle,content,note))
@@ -629,7 +611,7 @@ def check_account():
             if not wait_idle():errors.append('import:timeout')
             if not confirm.called:errors.append('import:no-confirmation')
             if not confirm.call_args.args[1].count('划掉游戏'):errors.append('import:no-game-closed-warning')
-        if len(import_calls)!=1 or import_calls[0][2]!=new_content or import_calls[0][3]!='小号 B':
+        if len(import_calls)!=1 or import_calls[0][2]!=new_content or import_calls[0][3]!='另一个账号.json':
             errors.append('import:wrong-call')
         if '账号已切换' not in dialog.message_var.get():errors.append('import:no-success-message')
         if dialog.undo_btn.instate(['disabled']):errors.append('undo:not-enabled')
@@ -642,10 +624,9 @@ def check_account():
         if len(import_calls)!=2 or import_calls[1][2]!=old_content or import_calls[1][3]!='撤销切换':
             errors.append('undo:wrong-call')
         if '已导回切换前的账号' not in dialog.message_var.get():errors.append('undo:no-success-message')
-        # a corrupted wrapper is rejected before any device write
-        bad=temp/'损坏的备份.crows-account'
-        record=json.loads(imported.read_text(encoding='utf-8'));record['sha256']='0'*64
-        bad.write_text(json.dumps(record,ensure_ascii=False),encoding='utf-8')
+        # a corrupted / non-JSON file is rejected before any device write
+        bad=temp/'损坏的备份.json'
+        bad.write_bytes(b'{ this is not valid json')
         shown=[]
         with patch.object(device,'import_account_backup',new=fake_import), \
              patch.object(guided.filedialog,'askopenfilename',return_value=str(bad)), \
@@ -654,7 +635,7 @@ def check_account():
             before=len(import_calls)
             dialog.import_backup();pump(80)
             if len(import_calls)!=before:errors.append('bad-backup:reached-device')
-            if not shown or 'SHA-256' not in str(shown[0]):errors.append('bad-backup:no-error')
+            if not shown or 'JSON' not in str(shown[0]):errors.append('bad-backup:no-error')
         dialog.close();pump(80)
         if dialog.window.winfo_exists():errors.append('close:still-open')
         if app._account_dialog_open or app._account_dialog is not None:errors.append('close:flag-not-cleared')
