@@ -76,7 +76,7 @@ def page_text(key):
 
 
 def manual_text():
-    header = '乌鸦服  ·  全能签与账号指南  ' + core.VERSION + '\n' + WARNING
+    header = ('乌鸦服  ·  全能签与账号指南  ' + core.VERSION + '\n' + core.CREDITS + '\n' + WARNING)
     chapters = [f'【{label}】\n\n' + page_text(key) for key, label in NAV]
     return '\n\n\n'.join([header, *chapters]) + '\n'
 
@@ -132,35 +132,55 @@ async def inspect_selected(serial, row):
 
 class GuideBook:
     """One modal per user request. Device reads are opt-in and never alter installer state."""
+
+    NAVY = '#102a43'
+    BG = '#edf3f7'
+    CARD = '#ffffff'
+    BORDER = '#d5e2eb'
+    INK = '#16324a'
+    BODY = '#3f5d76'
+    TEAL = '#0b7a73'
+    TEAL_DARK = '#065e59'
+    TEAL_SOFT = '#dcefee'
+
     def __init__(self, parent, key, backups, allow_scan):
         self.window = win = tk.Toplevel(parent)
-        win.title('全能签与账号指南  ·  乌鸦服')
+        win.title('全能签与账号指南  ·  乌鸦服  ·  ' + core.CREDITS)
         win.transient(parent)
-        w, h = min(930, win.winfo_screenwidth()-48), min(690, win.winfo_screenheight()-112)
-        win.geometry(f'{w}x{h}+{max(0,(win.winfo_screenwidth()-w)//2)}+{max(0,(win.winfo_screenheight()-h)//2-12)}')
+        win.configure(bg=self.BG)
+        w, h = min(960, win.winfo_screenwidth() - 48), min(700, win.winfo_screenheight() - 112)
+        win.geometry(f'{w}x{h}+{max(0, (win.winfo_screenwidth() - w) // 2)}+{max(0, (win.winfo_screenheight() - h) // 2 - 12)}')
         win.minsize(min(w, 750), min(h, 560))
         self.allow_scan, self.backups = allow_scan, backups
         self.pending = False
         self.events = queue.Queue()
         self.serial, self.rows = '', []
         self.nav = {}
-        strip = tk.Frame(win, bg='#123448', padx=18, pady=14)
-        strip.pack(fill='x')
+        header = tk.Frame(win, bg=self.NAVY, padx=20, pady=12)
+        header.pack(fill='x')
+        tk.Label(header, text='▍全能签与账号指南', bg=self.NAVY, fg='white',
+                 font=('Microsoft YaHei UI', 15, 'bold')).pack(side='left')
+        tk.Label(header, text=core.CREDITS, bg=self.NAVY, fg='#a9d6d3',
+                 font=('Microsoft YaHei UI', 9)).pack(side='right')
+        tabs = tk.Frame(win, bg=self.BG, padx=18, pady=10)
+        tabs.pack(fill='x')
         for page, label in NAV:
-            button = tk.Button(strip, text=label, font=('Microsoft YaHei UI', 11, 'bold'),
+            button = tk.Button(tabs, text=label, font=('Microsoft YaHei UI', 10, 'bold'),
                                command=lambda k=page: self.show(k), bd=0, cursor='hand2',
-                               padx=14, pady=7, activebackground='#d6f2ef', activeforeground='#105d59')
-            button.pack(side='left', padx=3)
+                               padx=14, pady=7, activebackground=self.TEAL_SOFT, activeforeground=self.TEAL_DARK)
+            button.pack(side='left', padx=(0, 6))
             self.nav[page] = button
-        self.bottom = ttk.Frame(win, padding=(18, 10))
+        self.bottom = tk.Frame(win, bg=self.BG, padx=18, pady=10)
         self.bottom.pack(side='bottom', fill='x')
         ttk.Button(self.bottom, text='返回向导', command=self.close).pack(side='right')
         self.copy = ttk.Button(self.bottom, text='复制登录文件名', command=self.copy_name)
         self.copy.pack(side='left')
         ttk.Button(self.bottom, text='查看电脑备份', command=self.backups).pack(side='left', padx=8)
-        self.panel = ttk.Frame(win, padding=(18, 4))
-        controls = ttk.Frame(self.panel)
-        controls.pack(fill='x', pady=4)
+        tk.Label(self.bottom, text=f'原创 {core.ORIGINAL_AUTHOR} · 修改 {core.MODIFIERS}', bg=self.BG, fg='#7b8fa1',
+                 font=('Microsoft YaHei UI', 8)).pack(side='left', padx=6)
+        self.panel = tk.Frame(win, bg='#e4eff4', padx=14, pady=10, highlightthickness=1, highlightbackground=self.BORDER)
+        controls = tk.Frame(self.panel, bg='#e4eff4')
+        controls.pack(fill='x', pady=(0, 6))
         self.detect = ttk.Button(controls, text='检测设备', command=self.scan)
         self.detect.pack(side='left')
         self.check = ttk.Button(controls, text='检查所选游戏', command=self.check_game)
@@ -170,24 +190,25 @@ class GuideBook:
         self.games.bind('<<ComboboxSelected>>', lambda _: self.selection())
         self.outcome = tk.StringVar(value='尚未检测。先连接一台设备，再点「检测设备」。')
         label = tk.Label(self.panel, textvariable=self.outcome, justify='left', anchor='w',
-                         bg='#e5f3f3', fg='#0e494d', padx=14, pady=8,
-                         font=('Microsoft YaHei UI', 10), wraplength=w-90)
-        label.pack(fill='x', pady=(4, 2))
-        label.bind('<Configure>', lambda e: label.configure(wraplength=max(120, e.width-36)))
-        pane = ttk.Frame(win, padding=(18, 12, 18, 4))
-        pane.pack(fill='both', expand=True)
-        self.pane = pane
-        self.text = t = tk.Text(pane, bd=0, wrap='char', padx=24, pady=14, width=24, height=6,
-            font=('Microsoft YaHei UI', 11), fg='#294259', bg='white', cursor='arrow', spacing2=4)
-        bar = ttk.Scrollbar(pane, command=t.yview)
+                         bg='#e4eff4', fg='#0e494d', padx=2, pady=2,
+                         font=('Microsoft YaHei UI', 10), wraplength=w - 110)
+        label.pack(fill='x')
+        label.bind('<Configure>', lambda e: label.configure(wraplength=max(120, e.width - 36)))
+        self.text_card = tk.Frame(win, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER)
+        self.text_card.pack(fill='both', expand=True, padx=18, pady=(0, 4))
+        self.pane = self.text_card
+        self.text = t = tk.Text(self.text_card, bd=0, wrap='char', padx=24, pady=16, width=24, height=6,
+                                font=('Microsoft YaHei UI', 11), fg=self.BODY, bg=self.CARD, cursor='arrow',
+                                spacing2=5, relief='flat')
+        bar = ttk.Scrollbar(self.text_card, command=t.yview)
         t.configure(yscrollcommand=bar.set)
         bar.pack(side='right', fill='y')
-        t.pack(fill='both', expand=True)
-        t.tag_configure('title', font=('Microsoft YaHei UI', 17, 'bold'), foreground='#13364c', spacing3=6)
-        t.tag_configure('lead', font=('Microsoft YaHei UI', 11, 'bold'), foreground='#066d68', spacing3=8)
-        t.tag_configure('step', font=('Microsoft YaHei UI', 11, 'bold'), foreground='#105965', spacing1=10, spacing3=3)
-        t.tag_configure('note', foreground='#8c4306', background='#fff3df', spacing1=10, spacing3=9)
-        t.tag_configure('identifier', foreground='#065e59', background='#dff5ef',
+        t.pack(side='left', fill='both', expand=True)
+        t.tag_configure('title', font=('Microsoft YaHei UI', 17, 'bold'), foreground=self.INK, spacing3=8)
+        t.tag_configure('lead', font=('Microsoft YaHei UI', 11, 'bold'), foreground=self.TEAL_DARK, spacing3=10)
+        t.tag_configure('step', font=('Microsoft YaHei UI', 11, 'bold'), foreground='#105965', spacing1=12, spacing3=4)
+        t.tag_configure('note', foreground='#8a5300', background='#fff4dc', spacing1=12, spacing3=10)
+        t.tag_configure('identifier', foreground=self.TEAL_DARK, background='#d7f0e9',
                         font=('Microsoft YaHei UI', 11, 'bold'))
         win.bind('<Escape>', lambda _: self.close())
         win.protocol('WM_DELETE_WINDOW', self.close)
@@ -200,21 +221,23 @@ class GuideBook:
             return
         title, lead, sections, note = PAGES[key]
         for page, button in self.nav.items():
-            button.configure(bg='#dcf5ee' if page==key else '#123448',
-                             fg='#0c514f' if page==key else '#ffffff')
+            if page == key:
+                button.configure(bg=self.TEAL, fg='white')
+            else:
+                button.configure(bg='#dbe8ef', fg='#234e6a')
         self.panel.pack_forget()
         if key == 'check':
-            self.panel.pack(side='bottom', fill='x', before=self.pane)
+            self.panel.pack(side='bottom', fill='x', padx=18, pady=(0, 8), before=self.text_card)
             self.check.configure(state='normal' if self.games.current() >= 0 else 'disabled')
         self.copy.configure(text='复制登录文件名')
         t = self.text
         t.configure(state='normal')
         t.delete('1.0', 'end')
-        t.insert('end', title+'\n', 'title')
-        t.insert('end', lead+'\n', 'lead')
+        t.insert('end', title + '\n', 'title')
+        t.insert('end', lead + '\n', 'lead')
         for subtitle, paragraph in sections:
-            t.insert('end', subtitle+'\n', 'step')
-            t.insert('end', paragraph+'\n')
+            t.insert('end', subtitle + '\n', 'step')
+            t.insert('end', paragraph + '\n')
         t.insert('end', note, 'note')
         for token in (ACCOUNT, core.GAME_IPA, '1.0.18257', '2062603'):
             pos = '1.0'
@@ -265,6 +288,7 @@ class GuideBook:
         for button in (self.detect, self.check, self.games, *self.nav.values()):
             button.configure(state='disabled')
         self.outcome.set('正在通过数据线只读检查。请保持解锁，等待结果。')
+
         def work():
             async def bounded():
                 return await asyncio.wait_for(operation(), timeout=25)

@@ -31,6 +31,16 @@ class Session:
             self.installation_verified = self.game_closed_confirmed = self.resources_completed = False
             self.reset_renewal()
 
+    def set_external(self, external):
+        """Switch install mode cleanly; a mode change invalidates prior device proof."""
+        if bool(external) == self.external_signing:
+            return
+        self.external_signing = bool(external)
+        self.game = ''
+        self.store = ''
+        self.installation_verified = self.game_closed_confirmed = self.resources_completed = False
+        self.reset_renewal()
+
     def change_directory(self, directory):
         if str(Path(directory).resolve()) != str(Path(self.directory).resolve()):
             self.directory = directory

@@ -1,4 +1,7 @@
-"""Build both 0.4.3 Windows packages from allowlisted, pinned offline inputs."""
+"""Build both 0.4.3 Windows packages from allowlisted, pinned offline inputs.
+
+Release script (original: 卟啉君). iLoader pins updated to 2.4.8 by 王八、寒枭.
+"""
 
 import hashlib
 import json
@@ -55,15 +58,15 @@ REVIEWED = {
 }
 LOADER_REPLACEMENTS = {
     'tools/iloader-windows-x64.exe': (
-        ROOT / 'upstream-v2.4.5-setup.exe',
-        6272185, '5aa357186a9dee86d3e52e876f38e1d33fd1f17add33aa4780129abdc221e833',
+        ROOT / 'upstream-v2.4.8-setup.exe',
+        6587796, '86ecaf74112a3bc210c49b129a01978edc20e93dc00f2e28081bc8cc3346ecb6',
     ),
     'tools/iloader-runtime-windows-x64.exe': (
         ROOT / 'runtime-verified' / 'iloader.exe',
-        25065984, 'd08776b9175cc4efcb90f03f3e33e0a72c5aea9a3c22c27477ed1f151b642448',
+        26146816, '42bc14e7d2c7bb8d7d3c8bf7af016e4f88f82ee8e0ffde997ad0c72dd6e781d2',
     ),
     'licenses/iloader-MIT.txt': (
-        ROOT / 'upstream-v2.4.5-LICENSE.txt',
+        ROOT / 'upstream-v2.4.8-LICENSE.txt',
         1063, 'c6e929e3490b6475e382b4f74aaddd068deb3bf27cca2109821591e692dfcb3b',
     ),
 }
@@ -392,7 +395,7 @@ def release():
 def verify_edition(directory, reports, base):
     options = {'directory': directory, 'reports': reports}
     tools = program_check(['--inspect-tools', str(base)], 'tools.json', **options)
-    require(tools['loader_version'] == '2.4.5' and tools['compact'] is (directory == UPDATE)
+    require(tools['loader_version'] == '2.4.8' and tools['compact'] is (directory == UPDATE)
             and tools['tools']['iloader_runtime'] == 'iloader-runtime-windows-x64.exe'
             and tools['offline_help_matches_ui'] is True and tools['device_operations'] == 0
             and len(tools['components']) == 3, 'TOOL_REPORT')

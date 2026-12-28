@@ -487,6 +487,43 @@ class GuideTests(unittest.TestCase):
             self.assertTrue(Path(row['path']).is_relative_to(private))
             self.assertFalse((payload/'private-backups').exists())
 
+    def test_loader_launch_shows_update_tip_and_avoids_duplicate_window(self):
+        guide=self.renewal_guide();guide.context=Mock();guide.clipboard=Mock();guide.small=Mock()
+        guide.log=None;guide.notice=None;guide.notice_var=None
+        guide.loader_temp_parent=None;guide.loader_temp_process=None
+        guide.loader_process=Mock();guide.loader_process.poll.return_value=None
+        guide.show_notice=Mock()
+        guide.open_loader(Path('game.ipa'))
+        notice=guide.show_notice.call_args.args[0]
+        self.assertIn('2.4.8',notice)
+        for word in ('Apple ID','登录报错','更新','iLoader'):
+            self.assertIn(word,notice)
+        with patch.object(platform_tools,'launch_loader') as launch:
+            guide.loader_process.poll.return_value=0
+            proc=Mock();launch.return_value=proc
+            guide.open_loader(Path('game.ipa'))
+        launch.assert_called_once_with(guide.context.return_value)
+        self.assertIs(guide.loader_process,proc)
+
+    def test_switching_install_mode_clears_previous_verification(self):
+        session=Session('a',True,'A',core.GAME_PREFIX+'.TEAM',installation_verified=True,
+                        game_closed_confirmed=True,resources_completed=True)
+        session.set_external(True)
+        self.assertTrue(session.external_signing)
+        self.assertEqual((session.game,session.store),('',''))
+        self.assertFalse(session.installation_verified or session.game_closed_confirmed or session.resources_completed)
+        session.set_external(False)
+        self.assertFalse(session.external_signing)
+
+    def test_multi_device_needs_explicit_choice(self):
+        guide=self.renewal_guide();guide.device_box=Mock();guide.device_box.current.return_value=-1
+        guide.read_device=Mock()
+        with self.assertRaises(core.SetupError):guide.use_selected_device(['A','B'])
+        guide.read_device.assert_not_called()
+        guide.device_box.current.return_value=1
+        guide.use_selected_device(['A','B'])
+        guide.read_device.assert_called_once_with('B')
+
 
 def run():
     from review_regressions import ReviewRegressions

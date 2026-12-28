@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 import asyncio
 import hashlib
 from pathlib import Path
+import re
 import time
 import uuid
 import zipfile
@@ -57,9 +58,245 @@ async def inspect_device(serial):
                 'CFBundleIdentifier','CFBundleDisplayName','CFBundleShortVersionString',
                 'CFBundleVersion','UIFileSharingEnabled','LSSupportsOpeningDocumentsInPlace',
                 'UISupportsDocumentBrowser']))
+        overview = await overview_from_client(client)
         return {'name': await rpc(client.get_value(key='DeviceName')), 'os':client.product_version,
                 'apps':[r for r in rows if r.get('CFBundleIdentifier') == GAME_PREFIX or str(r.get('CFBundleIdentifier','')).startswith((GAME_PREFIX+'.',STORE_PREFIX+'.'))],
-                'local_vpn_installed':any(r.get('CFBundleIdentifier')=='com.jkcoxson.LocalDevVPN' for r in rows)}
+                'local_vpn_installed':any(r.get('CFBundleIdentifier')=='com.jkcoxson.LocalDevVPN' for r in rows),
+                'overview': overview}
+
+
+# ---- Read-only device profile, minimum requirements and storage estimate ----
+# Chip/RAM are estimated from Apple's model identifier (lockdown does not expose RAM directly).
+MODEL_TABLE = {
+    'iPhone8,1':('iPhone 6s',2,'A9'),'iPhone8,2':('iPhone 6s Plus',2,'A9'),'iPhone8,4':('iPhone SE（第一代）',2,'A9'),
+    'iPhone9,1':('iPhone 7',2,'A10'),'iPhone9,3':('iPhone 7',2,'A10'),'iPhone9,2':('iPhone 7 Plus',3,'A10'),'iPhone9,4':('iPhone 7 Plus',3,'A10'),
+    'iPhone10,1':('iPhone 8',2,'A11'),'iPhone10,4':('iPhone 8',2,'A11'),'iPhone10,2':('iPhone 8 Plus',3,'A11'),'iPhone10,5':('iPhone 8 Plus',3,'A11'),
+    'iPhone10,3':('iPhone X',3,'A11'),'iPhone10,6':('iPhone X',3,'A11'),
+    'iPhone11,2':('iPhone XS',4,'A12'),'iPhone11,4':('iPhone XS Max',4,'A12'),'iPhone11,6':('iPhone XS Max',4,'A12'),'iPhone11,8':('iPhone XR',3,'A12'),
+    'iPhone12,1':('iPhone 11',4,'A13'),'iPhone12,3':('iPhone 11 Pro',4,'A13'),'iPhone12,5':('iPhone 11 Pro Max',4,'A13'),'iPhone12,8':('iPhone SE（第二代）',3,'A13'),
+    'iPhone13,1':('iPhone 12 mini',4,'A14'),'iPhone13,2':('iPhone 12',4,'A14'),'iPhone13,3':('iPhone 12 Pro',6,'A14'),'iPhone13,4':('iPhone 12 Pro Max',6,'A14'),
+    'iPhone14,4':('iPhone 13 mini',4,'A15'),'iPhone14,5':('iPhone 13',4,'A15'),'iPhone14,2':('iPhone 13 Pro',6,'A15'),'iPhone14,3':('iPhone 13 Pro Max',6,'A15'),
+    'iPhone14,6':('iPhone SE（第三代）',4,'A15'),'iPhone14,7':('iPhone 14',6,'A15'),'iPhone14,8':('iPhone 14 Plus',6,'A15'),
+    'iPhone15,2':('iPhone 14 Pro',6,'A16'),'iPhone15,3':('iPhone 14 Pro Max',6,'A16'),'iPhone15,4':('iPhone 15',6,'A16'),'iPhone15,5':('iPhone 15 Plus',6,'A16'),
+    'iPhone16,1':('iPhone 15 Pro',8,'A17 Pro'),'iPhone16,2':('iPhone 15 Pro Max',8,'A17 Pro'),
+    'iPhone17,3':('iPhone 16',8,'A18'),'iPhone17,4':('iPhone 16 Plus',8,'A18'),'iPhone17,1':('iPhone 16 Pro',8,'A18 Pro'),
+    'iPhone17,2':('iPhone 16 Pro Max',8,'A18 Pro'),'iPhone17,5':('iPhone 16e',8,'A18'),
+    'iPad11,1':('iPad mini（第五代）',3,'A12'),'iPad11,2':('iPad mini（第五代）',3,'A12'),
+    'iPad11,3':('iPad Air（第三代）',3,'A12'),'iPad11,4':('iPad Air（第三代）',3,'A12'),
+    'iPad11,6':('iPad（第八代）',3,'A12'),'iPad11,7':('iPad（第八代）',3,'A12'),
+    'iPad12,1':('iPad（第九代）',3,'A13'),'iPad12,2':('iPad（第九代）',3,'A13'),
+    'iPad13,1':('iPad Air（第四代）',4,'A14'),'iPad13,2':('iPad Air（第四代）',4,'A14'),
+    'iPad13,18':('iPad（第十代）',4,'A14'),'iPad13,19':('iPad（第十代）',4,'A14'),
+    'iPad13,4':('iPad Pro 11 英寸（第三代）',8,'M1'),'iPad13,5':('iPad Pro 11 英寸（第三代）',8,'M1'),
+    'iPad13,6':('iPad Pro 11 英寸（第三代）',8,'M1'),'iPad13,7':('iPad Pro 11 英寸（第三代）',8,'M1'),
+    'iPad13,8':('iPad Pro 12.9 英寸（第五代）',8,'M1'),'iPad13,9':('iPad Pro 12.9 英寸（第五代）',8,'M1'),
+    'iPad13,10':('iPad Pro 12.9 英寸（第五代）',16,'M1'),'iPad13,11':('iPad Pro 12.9 英寸（第五代）',16,'M1'),
+    'iPad14,1':('iPad mini（第六代）',4,'A15'),'iPad14,2':('iPad mini（第六代）',4,'A15'),
+    'iPad14,3':('iPad Pro 11 英寸（第四代）',8,'M2'),'iPad14,4':('iPad Pro 11 英寸（第四代）',8,'M2'),
+    'iPad14,5':('iPad Pro 12.9 英寸（第六代）',8,'M2'),'iPad14,6':('iPad Pro 12.9 英寸（第六代）',8,'M2'),
+    'iPad14,8':('iPad Air 11 英寸（M2）',8,'M2'),'iPad14,9':('iPad Air 11 英寸（M2）',8,'M2'),
+    'iPad14,10':('iPad Air 13 英寸（M2）',8,'M2'),'iPad14,11':('iPad Air 13 英寸（M2）',8,'M2'),
+    'iPad15,3':('iPad Air 11 英寸（M3）',8,'M3'),'iPad15,4':('iPad Air 11 英寸（M3）',8,'M3'),
+    'iPad15,5':('iPad Air 13 英寸（M3）',8,'M3'),'iPad15,6':('iPad Air 13 英寸（M3）',8,'M3'),
+    'iPad15,7':('iPad（第十一代）',6,'A16'),'iPad15,8':('iPad（第十一代）',6,'A16'),
+    'iPad16,1':('iPad mini（第七代）',8,'A17 Pro'),'iPad16,2':('iPad mini（第七代）',8,'A17 Pro'),
+    'iPad16,3':('iPad Pro 11 英寸（M4）',8,'M4'),'iPad16,4':('iPad Pro 11 英寸（M4）',8,'M4'),
+    'iPad16,5':('iPad Pro 11 英寸（M4）',16,'M4'),'iPad16,6':('iPad Pro 11 英寸（M4）',16,'M4'),
+    'iPad16,7':('iPad Pro 13 英寸（M4）',8,'M4'),'iPad16,8':('iPad Pro 13 英寸（M4）',8,'M4'),
+    'iPad16,9':('iPad Pro 13 英寸（M4）',16,'M4'),'iPad16,10':('iPad Pro 13 英寸（M4）',16,'M4'),
+}
+
+MIN_IOS = '13.0'
+MIN_IOS_TUPLE = (13, 0)
+MIN_RAM_GB = 3.0
+MIN_BATTERY_PERCENT = 20
+WORKING_RESERVE_BYTES = int(1.5 * 1024 ** 3)
+RECOMMENDED_FREE_BYTES = 12 * 1024 ** 3
+GIB = 1024 ** 3
+
+
+def mask_identifier(value, head=3, tail=4):
+    text = str(value or '')
+    if not text:
+        return '—'
+    if len(text) <= head + tail + 1:
+        return '已隐藏'
+    return text[:head] + '…' + text[-tail:]
+
+
+def lookup_model(product_type):
+    row = MODEL_TABLE.get(str(product_type or ''))
+    if row:
+        return row
+    return (str(product_type or '未知机型'), None, '未识别')
+
+
+def _as_int(value):
+    try:
+        number = int(float(value))
+        return number if number >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+async def _quick_value(client, domain):
+    try:
+        data = await asyncio.wait_for(client.get_value(domain=domain), timeout=4)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+async def overview_from_client(client):
+    """Read-only device profile from an already-open lockdown client (no pairing, no writes)."""
+    values = dict(getattr(client, 'all_values', {}) or {})
+    product_type = str(values.get('ProductType') or '')
+    model_name, ram_gb, chip = lookup_model(product_type)
+    battery = await _quick_value(client, 'com.apple.mobile.battery')
+    disk = await _quick_value(client, 'com.apple.disk_usage')
+    total = _as_int(disk.get('TotalDataCapacity')) or _as_int(disk.get('TotalDiskCapacity')) or _as_int(disk.get('TotalSystemCapacity')) or 0
+    free = _as_int(disk.get('TotalDataAvailable')) or _as_int(disk.get('AmountDataAvailable')) or _as_int(disk.get('TotalSystemAvailable')) or 0
+    if total and free > total:
+        free = total
+    capacity = _as_int(battery.get('BatteryCurrentCapacity'))
+    if capacity is not None and capacity > 100:
+        capacity = None
+    charging = bool(battery.get('BatteryIsCharging'))
+    ios = str(values.get('ProductVersion') or getattr(client, 'product_version', '') or '')
+    build = str(values.get('BuildVersion') or '')
+    device_name = str(values.get('DeviceName') or '')
+    return {
+        'name': device_name or model_name,
+        'model': model_name,
+        'product_type': product_type or '未知',
+        'chip': chip,
+        'ram_gb': ram_gb,
+        'ios': ios,
+        'build': build,
+        'device_class': str(values.get('DeviceClass') or ('iPad' if product_type.startswith('iPad') else 'iPhone' if product_type.startswith('iPhone') else '')),
+        'serial_masked': mask_identifier(values.get('SerialNumber') or ''),
+        'udid_masked': mask_identifier(values.get('UniqueDeviceID') or '', 4, 4),
+        'region': str(values.get('RegionInfo') or ''),
+        'total_bytes': total,
+        'free_bytes': free,
+        'used_bytes': max(0, total - free) if total and free else 0,
+        'battery': capacity,
+        'charging': charging,
+        'trusted': True,
+    }
+
+
+async def device_overview(serial):
+    async with connect(serial) as client:
+        return await overview_from_client(client)
+
+
+def minimum_requirements(manifest):
+    ipa = _as_int(((manifest or {}).get('compatible') or {}).get('bytes')) or 0
+    assets = sum(_as_int(row.get('bytes')) or 0 for row in (manifest or {}).get('expansion_files') or [])
+    need = ipa + assets
+    return {
+        'ipa_bytes': ipa, 'assets_bytes': assets, 'need_bytes': need,
+        'min_free_bytes': need + WORKING_RESERVE_BYTES,
+        'rec_free_bytes': max(RECOMMENDED_FREE_BYTES, need + WORKING_RESERVE_BYTES),
+        'min_ios': MIN_IOS, 'min_ios_tuple': MIN_IOS_TUPLE,
+        'min_ram_gb': MIN_RAM_GB, 'min_battery': MIN_BATTERY_PERCENT,
+    }
+
+
+def _ios_tuple(text):
+    parts = re.findall(r'\d+', str(text or ''))
+    if not parts:
+        return None
+    major = int(parts[0])
+    minor = int(parts[1]) if len(parts) > 1 else 0
+    return (major, minor)
+
+
+def evaluate_device(info, manifest):
+    """Compare a device profile against the installer's minimum/recommended requirements."""
+    info = info or {}
+    req = minimum_requirements(manifest)
+    checks = []
+    # iOS / iPadOS
+    ios = str(info.get('ios') or '')
+    version = _ios_tuple(ios)
+    if version is not None:
+        ok = version >= req['min_ios_tuple']
+        value = 'iOS/iPadOS ' + ios + (('（' + str(info.get('build')) + '）') if info.get('build') else '')
+        checks.append({'key': 'ios', 'label': '系统版本', 'value': value, 'need': '≥ ' + req['min_ios'],
+                       'level': 'ok' if ok else 'fail', 'status': '达标' if ok else '版本过低'})
+    else:
+        checks.append({'key': 'ios', 'label': '系统版本', 'value': '未识别', 'need': '≥ ' + req['min_ios'],
+                       'level': 'unknown', 'status': '未识别'})
+    # RAM (estimated from model table)
+    ram = info.get('ram_gb')
+    if ram:
+        ok = float(ram) >= req['min_ram_gb']
+        checks.append({'key': 'ram', 'label': '运行内存', 'value': f'{float(ram):g} GB', 'need': f'≥ {req["min_ram_gb"]:g} GB',
+                       'level': 'ok' if ok else 'fail', 'status': '达标' if ok else '内存偏低'})
+    else:
+        checks.append({'key': 'ram', 'label': '运行内存', 'value': '未识别（按机型表估算）', 'need': f'≥ {req["min_ram_gb"]:g} GB',
+                       'level': 'unknown', 'status': '未识别'})
+    # Storage
+    free = _as_int(info.get('free_bytes')) or 0
+    total = _as_int(info.get('total_bytes')) or 0
+    if free > 0:
+        if free >= req['rec_free_bytes']:
+            level, status = 'ok', '空间充足'
+        elif free >= req['min_free_bytes']:
+            level, status = 'warn', '空间偏紧'
+        else:
+            level, status = 'fail', '空间不足'
+        value = f'{free / GIB:.1f} GB 可用' + (f'（共 {total / GIB:.1f} GB）' if total else '')
+        need = f'≥ {req["min_free_bytes"] / GIB:.1f} GB（建议 {req["rec_free_bytes"] / GIB:.0f} GB）'
+        checks.append({'key': 'storage', 'label': '可用储存', 'value': value, 'need': need, 'level': level, 'status': status})
+    else:
+        checks.append({'key': 'storage', 'label': '可用储存', 'value': '未识别', 'need': f'≥ {req["min_free_bytes"] / GIB:.1f} GB',
+                       'level': 'unknown', 'status': '未识别'})
+    # Battery
+    battery = _as_int(info.get('battery'))
+    if battery is not None:
+        ok = battery >= req['min_battery']
+        checks.append({'key': 'battery', 'label': '电池电量', 'value': f'{battery}%' + (' · 充电中' if info.get('charging') else ''),
+                       'need': f'≥ {req["min_battery"]}%', 'level': 'ok' if ok else 'warn', 'status': '达标' if ok else '电量偏低'})
+    else:
+        checks.append({'key': 'battery', 'label': '电池电量', 'value': '未识别', 'need': f'≥ {req["min_battery"]}%',
+                       'level': 'unknown', 'status': '未识别'})
+    levels = [row['level'] for row in checks]
+    if 'fail' in levels:
+        overall, short, verdict = 'fail', '低于最低配置', '低于最低配置，可能安装失败，请先处理标红项目'
+    elif 'warn' in levels or 'unknown' in levels:
+        overall, short, verdict = 'warn', '配置偏低' if 'warn' in levels else '配置待确认', '基本满足最低配置，但有项目偏低或未识别，请查看详情'
+    else:
+        overall, short, verdict = 'ok', '满足最低配置', '满足最低配置，可以继续安装'
+    if free > 0:
+        if free >= req['rec_free_bytes']:
+            storage_level, storage_short, storage_text = 'ok', '空间充足', '空间充足，足够下载与安装'
+        elif free >= req['min_free_bytes']:
+            storage_level, storage_short, storage_text = 'warn', '空间偏紧', f'空间偏紧：够下载安装，但建议至少预留 {req["rec_free_bytes"] / GIB:.0f} GB'
+        else:
+            storage_level, storage_short, storage_text = 'fail', '空间不足', f'空间不足：至少还需要约 {(req["min_free_bytes"] - free) / GIB:.1f} GB 才能安全安装'
+    else:
+        storage_level, storage_short, storage_text = 'unknown', '空间未知', '未能读取可用储存空间，请在手机「设置 → 通用 → iPhone 储存空间」核对'
+    storage = {
+        'ipa_bytes': req['ipa_bytes'], 'assets_bytes': req['assets_bytes'], 'need_bytes': req['need_bytes'],
+        'min_free_bytes': req['min_free_bytes'], 'rec_free_bytes': req['rec_free_bytes'],
+        'free_bytes': free, 'total_bytes': total, 'level': storage_level, 'short': storage_short, 'text': storage_text,
+    }
+    if storage_level == 'fail' and overall != 'fail':
+        overall, short, verdict = 'fail', '空间不足', '可用储存不足，可能无法完成下载/安装，请先清理空间'
+    elif storage_level == 'warn' and overall == 'ok':
+        overall, short, verdict = 'warn', '空间偏紧', '基本满足要求，但储存空间偏紧，建议再清理一些空间'
+    return {'overall': overall, 'short': short, 'verdict': verdict, 'checks': checks, 'storage': storage,
+            'requirements': {k: v for k, v in req.items() if k != 'min_ios_tuple'}}
+
+
+def format_gb(value, digits=1):
+    try:
+        return f'{float(value) / GIB:.{digits}f} GB'
+    except (TypeError, ValueError):
+        return '—'
 
 
 async def verify_assets_present(context, serial, bundle):

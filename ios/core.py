@@ -27,7 +27,10 @@ MAX32 = 0xFFFFFFFF
 GAME_PREFIX = 'com.netease.g93na'
 STORE_PREFIX = 'com.SideStore.SideStore'
 VERSION = '0.4.3'
-LOADER_VERSION = '2.4.5'
+LOADER_VERSION = '2.4.8'
+ORIGINAL_AUTHOR = '卟啉君'
+MODIFIERS = '王八、寒枭'
+CREDITS = f'原创 {ORIGINAL_AUTHOR} · 修改 {MODIFIERS}'
 GAME_IPA = 'SMC-Crow-Offline-SideStore.ipa'
 
 

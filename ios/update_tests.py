@@ -4,7 +4,9 @@ from contextlib import asynccontextmanager
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import tempfile
+import time
 import tkinter as tk
 from tkinter import ttk
 import unittest
@@ -49,7 +51,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_manifest_and_instructions_agree(self):
         manifest=core.load_manifest()
-        self.assertEqual((core.VERSION,core.LOADER_VERSION),('0.4.3','2.4.5'))
+        self.assertEqual((core.VERSION,core.LOADER_VERSION),('0.4.3','2.4.8'))
         self.assertTrue(onboarding.compatible(sample(),manifest))
         self.assertEqual(manifest['compatible']['name'],core.GAME_IPA)
         for key in ('iloader','iloader_runtime'):
@@ -228,6 +230,106 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(g.session,workflow.Session('keep'))
 
 
+    def test_device_profile_lookup_and_masking(self):
+        self.assertEqual(device.lookup_model('iPhone15,2'), ('iPhone 14 Pro', 6, 'A16'))
+        self.assertEqual(device.lookup_model('iPad13,8'), ('iPad Pro 12.9 英寸（第五代）', 8, 'M1'))
+        self.assertEqual(device.lookup_model('iPhone99,9'), ('iPhone99,9', None, '未识别'))
+        self.assertEqual(device.mask_identifier('F2L12345678K2P'), 'F2L…8K2P')
+        self.assertEqual(device.mask_identifier('00008120-001A1B2C3D4E5F60', 4, 4), '0000…5F60')
+        self.assertEqual(device.mask_identifier('short'), '已隐藏')
+        self.assertEqual(device.mask_identifier(''), '—')
+
+    def test_minimum_requirements_follow_manifest_sizes(self):
+        manifest = core.load_manifest()
+        req = device.minimum_requirements(manifest)
+        ipa = manifest['compatible']['bytes']
+        assets = sum(row['bytes'] for row in manifest['expansion_files'])
+        self.assertEqual(req['ipa_bytes'], ipa)
+        self.assertEqual(req['assets_bytes'], assets)
+        self.assertEqual(req['need_bytes'], ipa + assets)
+        self.assertEqual(req['min_free_bytes'], req['need_bytes'] + device.WORKING_RESERVE_BYTES)
+        self.assertGreaterEqual(req['rec_free_bytes'], 12 * 1024 ** 3)
+        self.assertEqual((req['min_ios'], req['min_ram_gb'], req['min_battery']), ('13.0', 3.0, 20))
+
+    def test_evaluate_device_ok_warn_fail_and_storage(self):
+        manifest = core.load_manifest()
+        gib = 1024 ** 3
+        good = device.evaluate_device({'ios': '17.4', 'build': '21E236', 'ram_gb': 6, 'free_bytes': int(78.4 * gib),
+                                       'total_bytes': 256 * gib, 'battery': 86, 'charging': False}, manifest)
+        self.assertEqual((good['overall'], good['short'], good['storage']['level'], good['storage']['short']),
+                         ('ok', '满足最低配置', 'ok', '空间充足'))
+        self.assertTrue(all(row['level'] == 'ok' for row in good['checks']))
+        low = device.evaluate_device({'ios': '12.5', 'ram_gb': 2, 'free_bytes': 5 * gib,
+                                      'total_bytes': 32 * gib, 'battery': 15}, manifest)
+        self.assertEqual((low['overall'], low['short'], low['storage']['level'], low['storage']['short']),
+                         ('fail', '低于最低配置', 'fail', '空间不足'))
+        self.assertIn('至少还需要', low['storage']['text'])
+        self.assertEqual({row['key']: row['level'] for row in low['checks']},
+                         {'ios': 'fail', 'ram': 'fail', 'storage': 'fail', 'battery': 'warn'})
+        tight = device.evaluate_device({'ios': '16.0', 'ram_gb': 3, 'free_bytes': 9 * gib,
+                                        'total_bytes': 64 * gib, 'battery': 50}, manifest)
+        self.assertEqual((tight['overall'], tight['storage']['level']), ('warn', 'warn'))
+        self.assertIn('够下载安装', tight['storage']['text'])
+        unknown = device.evaluate_device({}, manifest)
+        self.assertEqual(unknown['overall'], 'warn')
+        self.assertEqual([row['level'] for row in unknown['checks']], ['unknown'] * 4)
+        self.assertEqual(unknown['storage']['level'], 'unknown')
+
+    def test_overview_from_client_reads_domains_and_masks(self):
+        gib = 1024 ** 3
+
+        class FakeClient:
+            all_values = {'DeviceName': '小鸦的 iPhone', 'ProductType': 'iPhone15,2', 'ProductVersion': '17.4',
+                          'BuildVersion': '21E236', 'DeviceClass': 'iPhone', 'SerialNumber': 'F2L12345678K2P',
+                          'UniqueDeviceID': '00008120-001A1B2C3D4E5F60', 'RegionInfo': 'CH/A'}
+
+            async def get_value(self, domain=None, key=None):
+                if domain == 'com.apple.mobile.battery':
+                    return {'BatteryCurrentCapacity': 86, 'BatteryIsCharging': True}
+                if domain == 'com.apple.disk_usage':
+                    return {'TotalDataCapacity': 256 * gib, 'TotalDataAvailable': 78 * gib}
+                return None
+
+        info = asyncio.run(device.overview_from_client(FakeClient()))
+        self.assertEqual((info['model'], info['chip'], info['ram_gb'], info['battery'], info['charging']),
+                         ('iPhone 14 Pro', 'A16', 6, 86, True))
+        self.assertEqual(info['ios'], '17.4')
+        self.assertEqual(info['build'], '21E236')
+        self.assertEqual(info['free_bytes'], 78 * gib)
+        self.assertEqual(info['used_bytes'], 178 * gib)
+        self.assertEqual(info['serial_masked'], 'F2L…8K2P')
+        self.assertEqual(info['udid_masked'], '0000…5F60')
+        self.assertNotIn('F2L12345678K2P', str(info))
+
+
+    def test_ui_settings_intro_seen_roundtrip(self):
+        g = guided.Guide.__new__(guided.Guide)
+        g.private = Path(tempfile.mkdtemp(prefix='crow-settings-'))
+        try:
+            g._load_ui_settings()
+            self.assertFalse(g.intro_seen)
+            self.assertEqual(g.theme_key, 'mecha')
+            g.intro_seen = True
+            g.theme_key = 'azure'
+            g.custom_background = ''
+            g._save_ui_settings()
+            data = json.loads((g.private / 'ui-settings.json').read_text(encoding='utf-8'))
+            self.assertIs(data['intro_seen'], True)
+            self.assertEqual(data['transition_theme'], 'azure')
+            g2 = guided.Guide.__new__(guided.Guide)
+            g2.private = g.private
+            g2._load_ui_settings()
+            self.assertTrue(g2.intro_seen)
+            self.assertEqual(g2.theme_key, 'azure')
+            # an older settings file without intro_seen must still show the guide once
+            (g.private / 'ui-settings.json').write_text(json.dumps({'transition_theme': 'crimson'}), encoding='utf-8')
+            g2._load_ui_settings()
+            self.assertFalse(g2.intro_seen)
+            self.assertEqual(g2.theme_key, 'crimson')
+        finally:
+            shutil.rmtree(g.private, ignore_errors=True)
+
+
 def check_layout():
     """Inspect Tk's own widget rectangles and callbacks. No USB operations, installs or browser."""
     root=tk.Tk()
@@ -235,7 +337,7 @@ def check_layout():
     counts=[]
     try:
         root.attributes('-alpha',0.0)
-        app=guided.Guide(root)
+        app=guided.Guide(root,auto_probe=False,show_first_run=False)
         root.report_callback_exception=lambda typ,err,tb:errors.append(typ.__name__)
 
         def visible(widget,stage):
@@ -294,3 +396,397 @@ def check_layout():
                 'pages':len(onboarding.NAV),'device_operations':0,'tk_scaling':round(float(root.tk.call('tk','scaling')),2)}
     finally:
         root.destroy()
+
+
+def check_transition():
+    """Exercise the mecha page-transition engine with a real visible Tk window (no device/network)."""
+    root=tk.Tk()
+    errors=[]
+    temp=Path(tempfile.mkdtemp(prefix='crow-transition-'))
+    app=None
+    try:
+        root.geometry('960x640+40+40')
+        app=guided.Guide(root,auto_probe=False,show_first_run=False)
+        app.private=temp
+        root.report_callback_exception=lambda typ,err,tb:errors.append(typ.__name__+': '+str(err))
+
+        def pump(ms):
+            end=time.time()+ms/1000.0
+            while time.time()<end:
+                root.update();time.sleep(0.004)
+
+        def wait_done(timeout=2.2):
+            end=time.time()+timeout
+            while time.time()<end and (app._transition_active or app._trans_after is not None):
+                root.update();time.sleep(0.004)
+            root.update_idletasks()
+            return not app._transition_active
+
+        def check_clean(stage,label):
+            if app.stage!=stage:errors.append(label+':stage='+str(app.stage))
+            if app._transition_active:errors.append(label+':still-active')
+            if len(app._fx_canvas.find_all()):errors.append(label+':items='+str(len(app._fx_canvas.find_all())))
+            if root.grab_current() is not None:errors.append(label+':grab-held')
+            if not app._fx_window.wm_attributes('-disabled'):errors.append(label+':overlay-not-clickthrough')
+
+        end=time.time()+1.6
+        while time.time()<end and not app._fx_ready:
+            root.update();time.sleep(0.01)
+        if not app._fx_ready:errors.append('transitions-not-ready')
+
+        # a tiny custom photo (PNG) for the custom-background theme
+        custom=temp/'custom_bg.png'
+        try:
+            from PIL import Image,ImageDraw
+            im=Image.new('RGB',(640,360),(20,40,80));d=ImageDraw.Draw(im)
+            for y in range(360):d.line([(0,y),(640,y)],fill=(20+y//3,60+y//5,120+y//4))
+            d.ellipse((400,60,580,240),fill=(255,170,90));im.save(custom)
+        except Exception as exc:
+            errors.append('custom-image-setup:'+type(exc).__name__)
+
+        themes=[('mecha',''),('azure',''),('crimson','')]
+        if custom.is_file():themes.append(('custom',str(custom)))
+        for theme,custom_path in themes:
+            app.theme_key=theme;app.custom_background=custom_path
+            app.intro();wait_done()
+            app.renew_options()
+            if not app._transition_active:errors.append(theme+':not-started')
+            if app.stage!='renew_options':errors.append(theme+':stage-not-built')
+            if not app._fx_canvas.find_all():errors.append(theme+':empty-cover')
+            if app._trans_info is None:errors.append(theme+':no-info')
+            elif app._trans_info['kind']!=('custom' if theme=='custom' else 'panels'):errors.append(theme+':kind')
+            if root.grab_current() is None:errors.append(theme+':no-input-guard')
+            if not wait_done():errors.append(theme+':timeout')
+            check_clean('renew_options',theme)
+            if app.main.cget('text')!='电脑续签':errors.append(theme+':main-button')
+            if len(app.secondary.winfo_children())!=3:errors.append(theme+':secondary-buttons')
+            app.home_screen();wait_done()
+            if app.stage!='intro':errors.append(theme+':home-return')
+
+        # rapid consecutive page changes must cancel the previous transition cleanly
+        app.renew_options();app.vpn_screen();app.manual_finish();app.intro()
+        if not wait_done():errors.append('rapid:timeout')
+        check_clean('intro','rapid')
+        if not getattr(app,'home_canvas',None) or not app.home_canvas.winfo_exists():errors.append('rapid:home-canvas')
+
+        # a page change in the middle of a reveal restarts the transition
+        app.renew_options();pump(130);app.vpn_screen()
+        if not wait_done():errors.append('mid-reveal:timeout')
+        check_clean('vpn','mid-reveal')
+
+        # missing custom photo must silently fall back to the default mecha panels
+        app.theme_key='custom';app.custom_background=str(temp/'missing.png')
+        app.intro();wait_done();app.renew_options()
+        if not wait_done():errors.append('missing-custom:timeout')
+        if app._trans_info is not None:errors.append('missing-custom:info-not-cleared')
+        check_clean('renew_options','missing-custom')
+
+        # dialog apply saves the choice and plays one demo transition on the current page
+        app.home_screen();wait_done()
+        app.transition_settings()
+        dlg=app._bg_dialog
+        if dlg is None or not dlg.window.winfo_exists():errors.append('dialog:not-open')
+        else:
+            dlg.select('crimson');dlg.apply()
+            pump(160)
+            if not app._transition_active:errors.append('dialog:demo-not-started')
+            if not wait_done():errors.append('dialog:demo-timeout')
+            check_clean('intro','dialog')
+            saved=temp/'ui-settings.json'
+            if not saved.is_file() or json.loads(saved.read_text(encoding='utf-8')).get('transition_theme')!='crimson':
+                errors.append('dialog:not-saved')
+            if app.theme_key!='crimson':errors.append('dialog:theme-not-applied')
+
+        # every real page title must fit the cut-in banner at the smallest supported width
+        titles=('怎么给原游戏续签？','还差一个电脑组件，可从完整版安装','2 / 6  用数据线连接并解锁 iPhone 或 iPad',
+                '选你自己的设备','已找到：iPhone（iOS/iPadOS 18.2）','电脑续签  /  用 iLoader 2.4.8 覆盖安装',
+                '3 / 6  在 iLoader 2.4.8 中安装游戏','已核对原应用和账号文件','4 / 6  现在在设备上打开游戏一次，再划掉它',
+                '5 / 6  正在准备导入资源','6 / 6  资源已导入，现在到设备上进游戏','全能签安装路径：资源导入已完成',
+                '本次游戏安装已完成','续签 1 / 6  覆盖修复 SideStore','续签 1 / 6  安装随包的 SideStore',
+                '续签 2 / 6  自动准备远程配对文件','续签 3 / 6  连接已装好的「猫咪」（LocalDevVPN）',
+                '续签 4 / 6  在设备上让 SideStore 自己刷新成功一次','续签 5 / 6  在 SideStore 接管游戏',
+                '续签 6 / 6  拔线后真正测试一次','当前设置已完成','CROW 安装助手')
+        for width in (900,1040):
+            maxw=width-206
+            for title in titles:
+                font,lines=app._title_layout(title,maxw)
+                if len(lines)>2 or max(font.measure(line) for line in lines)>maxw or font.cget('size')<17:
+                    errors.append('title-overflow:'+title[:18])
+        if 'link_bg' not in app.home_actions:errors.append('home:no-background-link')
+        return {'passed':not errors,'transition_errors':errors[:24],'themes_tested':[theme for theme,_ in themes],
+                'rapid_switch':not any(e.startswith('rapid') for e in errors),
+                'mid_reveal_switch':not any(e.startswith('mid-reveal') for e in errors),
+                'missing_custom_fallback':not any(e.startswith('missing-custom') for e in errors),
+                'dialog_apply':not any(e.startswith('dialog') for e in errors),
+                'title_layout_ok':not any(e.startswith('title-overflow') for e in errors),
+                'device_operations':0,'network_operations':0}
+    finally:
+        try:
+            if app is not None and app._bg_dialog and app._bg_dialog.window.winfo_exists():app._bg_dialog.close()
+        except Exception:pass
+        try:root.destroy()
+        except Exception:pass
+        shutil.rmtree(temp,ignore_errors=True)
+
+
+def check_device():
+    """Exercise the read-only device strip, step-2 check panel, details window and simulated auto-probe."""
+    root = tk.Tk()
+    errors = []
+    temp = Path(tempfile.mkdtemp(prefix='crow-device-'))
+    app = None
+    window = None
+    gib = 1024 ** 3
+    good = {'state': 'connected', 'name': '小鸦的 iPhone', 'model': 'iPhone 14 Pro', 'product_type': 'iPhone15,2',
+            'chip': 'A16', 'ram_gb': 6, 'ios': '17.4', 'build': '21E236', 'device_class': 'iPhone',
+            'serial_masked': 'F2L…8K2P', 'udid_masked': '0000…A1B2', 'region': 'CH/A',
+            'total_bytes': 256 * gib, 'free_bytes': int(78.4 * gib), 'used_bytes': 256 * gib - int(78.4 * gib),
+            'battery': 86, 'charging': False, 'trusted': True}
+    low = {'state': 'connected', 'name': '旧手机', 'model': 'iPhone 6s', 'product_type': 'iPhone8,1',
+           'chip': 'A9', 'ram_gb': 2, 'ios': '12.5', 'build': '16H62', 'device_class': 'iPhone',
+           'serial_masked': 'DNP…4Q1M', 'udid_masked': '1111…9F0E', 'region': 'CH/A',
+           'total_bytes': 32 * gib, 'free_bytes': int(5.2 * gib), 'used_bytes': 32 * gib - int(5.2 * gib),
+           'battery': 15, 'charging': False, 'trusted': True}
+    try:
+        root.geometry('900x610+40+40')
+        root.attributes('-topmost', True)
+        root.lift()
+        app = guided.Guide(root, auto_probe=True)
+        app.private = temp
+        root.report_callback_exception = lambda typ, err, tb: errors.append(typ.__name__ + ': ' + str(err))
+
+        def pump(ms):
+            end = time.time() + ms / 1000.0
+            while time.time() < end:
+                root.update(); time.sleep(0.004)
+
+        def settle():
+            root.update_idletasks(); root.update(); root.update_idletasks()
+
+        def canvas_inside(canvas, label):
+            if not canvas or not canvas.winfo_exists():
+                errors.append(label + ':missing-canvas'); return
+            w, h = canvas.winfo_width(), canvas.winfo_height()
+            if w < 50 or h < 20:
+                errors.append(label + ':tiny-canvas'); return
+            for item in canvas.find_all():
+                box = canvas.bbox(item)
+                if not box: continue
+                if box[0] < -2 or box[1] < -2 or box[2] > w + 2 or box[3] > h + 2:
+                    errors.append(f'{label}:item-outside:{box}:{w}x{h}'); break
+
+        def visible(widget, stage):
+            if isinstance(widget, (tk.Button, ttk.Button, ttk.Combobox, ttk.Label, tk.Label)):
+                if (not widget.winfo_ismapped() or widget.winfo_height() + 2 < widget.winfo_reqheight()
+                        or isinstance(widget, (tk.Button, ttk.Button)) and widget.winfo_width() + 2 < widget.winfo_reqwidth()):
+                    errors.append(f'{stage}:{widget.winfo_class()}:{str(widget.cget("text"))[:24] if not isinstance(widget, ttk.Combobox) else "list"}')
+            for child in widget.winfo_children():
+                if not isinstance(child, tk.Toplevel) and child.winfo_manager():
+                    visible(child, stage)
+
+        # 1) simulated auto-probe on the home page (no real USB access)
+        async def fake_devices():
+            return ['TESTSERIAL0001']
+
+        async def fake_overview(serial):
+            return dict(good)
+
+        with patch.object(device, 'devices', new=fake_devices), patch.object(device, 'device_overview', new=fake_overview):
+            end = time.time() + 3.5
+            while time.time() < end and app.device_state.get('state') != 'connected':
+                root.update(); time.sleep(0.01)
+        if app.device_state.get('state') != 'connected' or app.device_state.get('model') != 'iPhone 14 Pro':
+            errors.append('auto-probe:' + str(app.device_state.get('state')))
+        pump(150)
+        canvas_inside(app.device_canvas, 'home-strip')
+        canvas_inside(app.home_canvas, 'home-cards')
+        if not app.device_canvas.find_all():
+            errors.append('home-strip:empty')
+
+        # 2) step-2 connect screen with connected / low / waiting states at the minimum size
+        app._fx_ready = False
+        app.connect_screen()
+        app.device_state = dict(good); app._draw_device_check(); settle()
+        canvas_inside(app.device_check_canvas, 'connect-good')
+        visible(root, 'connect-good')
+        app.device_state = dict(low); app._draw_device_check(); settle()
+        canvas_inside(app.device_check_canvas, 'connect-low')
+        if app.device_check_canvas.winfo_height() < 105:
+            errors.append('connect-low:panel-squeezed')
+        for state, label in (({'state': 'none'}, 'connect-none'), ({'state': 'untrusted'}, 'connect-untrusted'),
+                             ({'state': 'probing'}, 'connect-probing')):
+            app.device_state = state; app._draw_device_check(); settle()
+            canvas_inside(app.device_check_canvas, label)
+
+        # 3) choose screen compact strip + combobox layout at 900x610
+        manifest = core.load_manifest()
+        row = {'CFBundleIdentifier': core.GAME_PREFIX, 'CFBundleShortVersionString': manifest['app_version'],
+               'CFBundleVersion': manifest['app_build'], 'UIFileSharingEnabled': True}
+        app.session.external_signing = True
+        app.choose({'name': '小鸦的 iPhone', 'os': '17.4', 'apps': [row], 'local_vpn_installed': False, 'overview': dict(good)})
+        settle()
+        canvas_inside(app.device_strip_canvas, 'choose-strip')
+        visible(root, 'choose')
+        if app.game_box.current() != 0:
+            errors.append('choose:game-not-selected')
+
+        # 4) details window renders and updates for connected / low / waiting states
+        app.show_device_details()
+        window = app.device_window
+        pump(200)
+        if window is None or not window.window.winfo_exists():
+            errors.append('details:not-open')
+        else:
+            for state, label in ((good, 'good'), (low, 'low'), ({'state': 'untrusted'}, 'untrusted'), ({'state': 'none'}, 'none')):
+                window.update(state, manifest); settle()
+                if not window.window.winfo_exists() or not window.body.winfo_children():
+                    errors.append('details-empty:' + label)
+            window.close()
+        app.show_device_details()
+        if not app.device_window or not app.device_window.window.winfo_exists():
+            errors.append('details:reopen-failed')
+        else:
+            app.device_window.close()
+            app.device_window = None
+
+        # 5) refresh callback and failure fallbacks
+        app._auto_probe_enabled = False
+        app._device_probe_now(manual=True)
+        if app._device_probe_running:
+            errors.append('manual-probe-ran-while-disabled')
+        app.device_state = {'state': 'connected', 'ios': 'bad', 'ram_gb': None, 'free_bytes': 0}
+        app._draw_device_panel(); app._draw_device_check(); app._draw_device_strip(); settle()
+        if errors:
+            pass
+        return {'passed': not errors, 'device_errors': errors[:24], 'auto_probe_simulated': True,
+                'states_tested': ['connected-good', 'connected-low', 'untrusted', 'none', 'probing'],
+                'canvas_bounds_checked': True, 'details_window_checked': True,
+                'device_operations': 0, 'network_operations': 0}
+    finally:
+        try:
+            if app is not None and getattr(app, 'device_window', None) is not None and app.device_window.window.winfo_exists():
+                app.device_window.close()
+        except Exception:
+            pass
+        try: root.destroy()
+        except Exception: pass
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def check_first_run():
+    """First launch must show the mandatory guide with a 5-second close countdown; later launches stay quiet."""
+    root = tk.Tk()
+    errors = []
+    temp = Path(tempfile.mkdtemp(prefix='crow-first-run-'))
+    app = None
+    try:
+        root.geometry('1000x680+40+40')
+        root.attributes('-topmost', True)
+        root.lift()
+        app = guided.Guide(root, auto_probe=False, show_first_run=False)
+        app.private = temp
+        app._fx_ready = False
+        root.report_callback_exception = lambda typ, err, tb: errors.append(typ.__name__ + ': ' + str(err))
+
+        def settle(ms=120):
+            end = time.time() + ms / 1000.0
+            while time.time() < end:
+                root.update(); time.sleep(0.005)
+
+        app.intro_seen = False
+        app._show_first_run_enabled = True
+        app._maybe_show_first_run()
+        settle(200)
+        intro = app.first_run_window
+        if intro is None or not intro.window.winfo_exists():
+            errors.append('not-shown')
+            return {'passed': False, 'first_run_errors': errors, 'device_operations': 0, 'network_operations': 0}
+        win = intro.window
+        initial_text = str(intro.close_button.cget('text'))
+        if guided.FIRST_RUN_SECONDS != 5:
+            errors.append('duration-not-5:' + str(guided.FIRST_RUN_SECONDS))
+        if initial_text != '请先滑到最底部':
+            errors.append('initial-text:' + initial_text)
+        if intro.ready or not intro.close_button.instate(['disabled']) or intro.reached_bottom or intro.deadline is not None:
+            errors.append('button-or-countdown-started-too-early')
+        if '底部' not in intro.hint.get():
+            errors.append('no-scroll-hint:' + intro.hint.get())
+        if str(win.grab_current()) != str(win):
+            errors.append('no-modal-grab')
+        # closing attempts before scrolling to the bottom must be refused
+        intro.try_close(); settle(60)
+        if not win.winfo_exists():
+            errors.append('closed-by-x-before-scroll')
+        app.close(); settle(60)
+        if not win.winfo_exists() or not root.winfo_exists():
+            errors.append('root-close-bypassed-guide')
+        if '最底部' not in intro.hint.get():
+            errors.append('no-scroll-refusal-hint:' + intro.hint.get())
+        # simply waiting must NOT start the countdown: the user has to scroll to the bottom first
+        settle(350)
+        if intro.reached_bottom or intro.deadline is not None or intro.ready:
+            errors.append('countdown-started-without-reaching-bottom')
+        if '关闭时间' in str(intro.close_button.cget('text')):
+            errors.append('countdown-shown-before-bottom')
+        # scroll to the very bottom -> now the 5-second countdown begins
+        intro.text.yview_moveto(1.0); settle(280)
+        if not intro.reached_bottom or intro.deadline is None:
+            errors.append('bottom-not-detected')
+        countdown_text = str(intro.close_button.cget('text'))
+        if not (countdown_text.startswith('关闭时间') and countdown_text.endswith('秒')):
+            errors.append('countdown-text-after-bottom:' + countdown_text)
+        if intro.ready or not intro.close_button.instate(['disabled']):
+            errors.append('enabled-right-after-bottom')
+        # speed up the remaining countdown and verify the enabled state
+        intro.deadline = time.monotonic() + 0.3
+        end = time.time() + 1.6
+        while time.time() < end and not intro.ready:
+            root.update(); time.sleep(0.01)
+        if not intro.ready:
+            errors.append('countdown-never-finished')
+        if intro.close_button.instate(['disabled']):
+            errors.append('button-still-disabled')
+        final_text = str(intro.close_button.cget('text'))
+        if final_text != '我已阅读，关闭':
+            errors.append('final-text:' + final_text)
+        # close for real -> persisted, no second popup
+        intro.close_button.invoke(); settle(120)
+        if win.winfo_exists():
+            errors.append('not-closed-after-ready')
+        if not app.intro_seen:
+            errors.append('intro-seen-not-set')
+        settings = temp / 'ui-settings.json'
+        persisted = settings.is_file() and json.loads(settings.read_text(encoding='utf-8')).get('intro_seen') is True
+        if not persisted:
+            errors.append('intro-seen-not-persisted')
+        if app.first_run_window is not None:
+            errors.append('window-ref-not-cleared')
+        app._maybe_show_first_run(); settle(100)
+        if app.first_run_window is not None:
+            errors.append('shown-again-in-session')
+        g2 = guided.Guide.__new__(guided.Guide)
+        g2.private = temp
+        g2._load_ui_settings()
+        if not g2.intro_seen:
+            errors.append('not-loaded-as-seen')
+        # an old settings file without intro_seen still requires the guide once
+        settings.write_text(json.dumps({'transition_theme': 'mecha'}), encoding='utf-8')
+        g2._load_ui_settings()
+        if g2.intro_seen:
+            errors.append('old-settings-treated-as-seen')
+        return {'passed': not errors, 'first_run_errors': errors[:24], 'duration_seconds': guided.FIRST_RUN_SECONDS,
+                'requires_scroll_to_bottom': not any(e.startswith(('countdown-started-without', 'bottom-not-detected')) for e in errors),
+                'initial_button_text': initial_text, 'countdown_started_text': countdown_text,
+                'final_button_text': final_text,
+                'close_blocked_until_zero': not any(e.startswith('closed-') for e in errors),
+                'persisted_intro_seen': persisted,
+                'device_operations': 0, 'network_operations': 0}
+    finally:
+        try:
+            if app is not None and getattr(app, 'first_run_window', None) is not None:
+                app.first_run_window.window.destroy()
+        except Exception:
+            pass
+        try: root.destroy()
+        except Exception: pass
+        shutil.rmtree(temp, ignore_errors=True)
