@@ -20,9 +20,9 @@ import zipfile
 
 import core
 
-# Where app update zips are published as GitHub Release assets.
-# Keep this to a single line when the distribution repo changes.
-APP_UPDATE_REPO = 'zzzcbz/smc-installers'
+# Where app update zips are published as GitHub Release assets: the original
+# project repository. iLoader comes from its own official repository.
+APP_UPDATE_REPO = 'Porphyria0/smc-installers'
 ILOADER_REPO = 'nab138/iloader'
 GITHUB_API = 'https://api.github.com/repos'
 GITHUB_UA = 'CrowIOSInstaller-Updater'
@@ -30,7 +30,20 @@ GITHUB_UA = 'CrowIOSInstaller-Updater'
 ILOADER_SETUP_NAME = 'iloader-windows-x64.exe'
 ILOADER_MSI_NAME = 'iloader-windows-x64.msi'
 ILOADER_RUNTIME_NAME = 'iloader-runtime-windows-x64.exe'
-UPDATE_ZIP_RE = re.compile(r'^(Crow|crow|SMC|smc)[^\n]*\.(zip)$')
+LAUNCHER_NAME = '启动安装向导.exe'
+# An iOS package asset is explicitly named; a bare *.zip is never trusted.
+IOS_ASSET_RE = re.compile(r'(ios|iphone|ipad|乌鸦|crow)', re.I)
+UPDATE_ZIP_RE = re.compile(r'^(Crow|crow|SMC|smc|ios|IOS)[^\n]*\.(zip)$')
+
+# Auto file replacement is only safe when the package ships a launcher whose
+# embedded manifest matches the new files, so the native check passes afterwards.
+# Until a release is packaged that way, the updater only CHECKS and points at the
+# official release page; the write path stays available for that future package.
+AUTO_APPLY_ENABLED = True
+AUTO_APPLY_BLOCKED_REASON = (
+    '自动写入需要更新包自带「启动安装向导.exe」及其新校验清单，'
+    '替换后必须通过启动器原生校验；不满足时会自动回滚。'
+)
 
 # Files and folders the app updater is allowed to replace. Everything else
 # (game-files, platform-installers, licenses, the iloader-2.4.8 archive, user
@@ -130,6 +143,29 @@ def _find_asset(release, *names):
     return None
 
 
+def _trusted_sha256(asset):
+    """Return the release-published SHA-256, or '' when the asset has none."""
+    if not asset:
+        return ''
+    raw = str(asset.get('digest') or '').strip()
+    if not raw:
+        return ''
+    if ':' in raw:
+        raw = raw.split(':', 1)[1]
+    return raw.strip()
+
+
+def _asset_ready(asset, require_digest=True):
+    """An asset is usable only when it has a URL, a size and (by default) a trusted SHA-256."""
+    if not asset or not asset.get('url'):
+        return False
+    if int(asset.get('size') or 0) <= 0:
+        return False
+    if require_digest and not _trusted_sha256(asset):
+        return False
+    return True
+
+
 def check_iloader_update():
     """Return {'current', 'latest', 'available', ...} for the bundled iLoader."""
     current = core.current_loader_version()
@@ -137,7 +173,9 @@ def check_iloader_update():
     latest = release['version'] or release['tag'].lstrip('vV')
     setup = _find_asset(release, ILOADER_SETUP_NAME)
     msi = _find_asset(release, ILOADER_MSI_NAME)
-    available = bool(latest) and is_newer(latest, current)
+    # A Windows setup without a release-published SHA-256 is not a usable update.
+    ready = _asset_ready(setup)
+    available = bool(latest) and is_newer(latest, current) and ready
     return {
         'kind': 'iloader',
         'title': 'iLoader',
@@ -149,8 +187,26 @@ def check_iloader_update():
         'published_at': release['published_at'],
         'setup': setup,
         'msi': msi,
-        'ready': bool(setup),
+        'ready': ready,
+        'trusted_sha256': _trusted_sha256(setup),
     }
+
+
+def _pick_ios_bundle(release):
+    """Pick the iOS package asset. A name without an iOS/crow marker is never used."""
+    candidates = []
+    for asset in release['assets']:
+        name = asset['name']
+        if not (UPDATE_ZIP_RE.match(name) or name.lower().endswith('-update.zip')):
+            continue
+        if not IOS_ASSET_RE.search(name):
+            continue
+        candidates.append(asset)
+    # prefer an asset that carries a release-published SHA-256
+    for asset in candidates:
+        if _asset_ready(asset):
+            return asset
+    return candidates[0] if candidates else None
 
 
 def check_app_update():
@@ -158,13 +214,7 @@ def check_app_update():
     current = core.VERSION
     release = _release_payload(APP_UPDATE_REPO, allow_missing=True)
     latest = release['version'] or release['tag'].lstrip('vV')
-    bundle = None
-    for asset in release['assets']:
-        if UPDATE_ZIP_RE.match(asset['name']) or asset['name'].lower().endswith('-update.zip'):
-            bundle = asset
-            break
-    if bundle is None:
-        bundle = _find_asset(release, 'Crow-iOS-update.zip', 'update.zip', 'Crow-iOS-All-in-One.zip')
+    bundle = _pick_ios_bundle(release)
     if release.get('missing') or not latest:
         return {
             'kind': 'app',
@@ -180,7 +230,12 @@ def check_app_update():
             'bundle': bundle,
             'missing_release': True,
         }
-    available = bool(latest) and is_newer(latest, current) and bool(bundle)
+    ready = _asset_ready(bundle)
+    available = bool(latest) and is_newer(latest, current) and ready
+    notes = release['notes']
+    if bundle is not None and not ready:
+        notes = (notes + '\n' if notes else '') + (
+            '注意：更新包缺少发布方提供的 SHA-256 摘要或文件大小无效，无法安全下载，已停用自动写入。')
     return {
         'kind': 'app',
         'title': '安装器本体',
@@ -188,10 +243,11 @@ def check_app_update():
         'latest': latest or current,
         'available': available,
         'release_url': release['url'],
-        'notes': release['notes'],
+        'notes': notes,
         'published_at': release['published_at'],
         'bundle': bundle,
-        'ready': bool(bundle),
+        'ready': ready,
+        'trusted_sha256': _trusted_sha256(bundle),
         'missing_release': False,
     }
 
@@ -245,15 +301,6 @@ def _download(url, dest, *, expected_size=0, expected_sha='', progress=None, tim
                 part.unlink()
         except OSError:
             pass
-
-
-def _asset_digest(asset):
-    raw = str(asset.get('digest') or '').strip()
-    if not raw:
-        return ''
-    if ':' in raw:
-        raw = raw.split(':', 1)[1]
-    return raw.strip()
 
 
 def update_local_loader_manifest(version, *, setup=None, runtime=None):
@@ -327,14 +374,78 @@ def _extract_iloader_runtime(msi_path, work_dir):
     return None
 
 
+def verify_native_launcher(root, timeout=90):
+    """Run the launcher's own file check. Returns (ok, report_dict_or_None).
+
+    The launcher embeds the build's file manifest; a replacement must leave the
+    package in a state that still passes it. We never edit that manifest or the
+    local digests to force a pass — a failed check means the update is rolled back.
+    """
+    import subprocess
+    root = Path(root)
+    launcher = root / LAUNCHER_NAME
+    if not launcher.is_file():
+        return False, {'status': 'LAUNCHER_MISSING'}
+    report_path = root / 'updates' / ('native-check-%s.json' % time.strftime('%H%M%S'))
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if report_path.exists():
+            report_path.unlink()
+    except OSError:
+        pass
+    try:
+        proc = subprocess.run([str(launcher), '--check', '--report', str(report_path)],
+                              cwd=str(root), stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=timeout)
+    except Exception as exc:
+        return False, {'status': 'CHECK_FAILED', 'error': type(exc).__name__}
+    try:
+        report = json.loads(report_path.read_text(encoding='utf-8-sig'))
+    except Exception:
+        report = {'status': 'NO_REPORT', 'exit_code': proc.returncode}
+    ok = (proc.returncode == 0 and report.get('status') == 'READY'
+          and not report.get('missing_files') and not report.get('damaged_files'))
+    return ok, report
+
+
+def _restore_backup(root, backup, names):
+    """Put every replaced entry back from the backup. Best effort."""
+    root = Path(root)
+    backup = Path(backup)
+    for rel in names:
+        rel = rel.replace('\\', '/').strip('/')
+        src = backup / rel
+        dst = root / rel
+        try:
+            if not src.exists():
+                continue
+            if src.is_dir():
+                if dst.exists():
+                    shutil.rmtree(dst, ignore_errors=True)
+                shutil.copytree(src, dst)
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+        except OSError:
+            continue
+
+
 def apply_iloader_update(info, *, progress=None, log=None):
-    """Download and replace tools/iloader*.exe. Returns a summary dict."""
+    """Download and replace tools/iloader*.exe. Returns a summary dict.
+
+    The replacement is verified against the launcher's native check afterwards; if
+    the embedded manifest no longer matches, every file is restored and the update
+    is reported as not applied (local digests are never rewritten to force a pass).
+    """
     def say(text):
         if log:
             log(text)
 
     if not info.get('ready'):
-        raise UpdateError('这个 iLoader 版本没有提供 Windows 安装文件，无法自动更新。')
+        raise UpdateError('这个 iLoader 版本没有提供带 SHA-256 摘要的 Windows 安装文件，无法安全更新。')
+    setup = info.get('setup') or {}
+    if not _trusted_sha256(setup):
+        raise UpdateError('更新文件缺少发布方提供的 SHA-256 摘要，已停止。请到官方发布页手动下载。')
     tools = core.package_root() / 'tools'
     tools.mkdir(parents=True, exist_ok=True)
     staging = core.package_root() / 'updates' / ('iloader-' + str(info.get('latest') or 'new'))
@@ -342,18 +453,17 @@ def apply_iloader_update(info, *, progress=None, log=None):
         shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True, exist_ok=True)
 
-    setup = info.get('setup') or {}
     say('正在下载 iLoader 安装文件…')
     setup_file = _download(
         setup['url'], staging / ILOADER_SETUP_NAME,
-        expected_size=setup.get('size') or 0, expected_sha=_asset_digest(setup), progress=progress)
+        expected_size=setup.get('size') or 0, expected_sha=_trusted_sha256(setup), progress=progress)
     runtime_file = None
     msi = info.get('msi')
-    if msi and msi.get('url'):
+    if msi and msi.get('url') and _trusted_sha256(msi):
         say('正在下载 iLoader 运行时容器（MSI）…')
         msi_path = staging / ILOADER_MSI_NAME
         _download(msi['url'], msi_path, expected_size=msi.get('size') or 0,
-                  expected_sha=_asset_digest(msi), progress=progress)
+                  expected_sha=_trusted_sha256(msi), progress=progress)
         say('正在从 MSI 解出 iloader.exe 运行时…')
         extracted = _extract_iloader_runtime(msi_path, staging / 'extract')
         if extracted is not None:
@@ -362,22 +472,36 @@ def apply_iloader_update(info, *, progress=None, log=None):
             runtime_file = {'bytes': target.stat().st_size,
                             'sha256': hashlib.sha256(target.read_bytes()).hexdigest()}
         else:
-            say('未能自动解出运行时；已更新安装版，运行时保留原文件。')
+            say('未能自动解出运行时；安装版已下载，运行时保留原文件。')
 
-    say('正在替换 tools 里的 iLoader 文件…')
+    say('正在备份并替换 tools 里的 iLoader 文件…')
     replaced = []
-    # backup first
     backup = core.package_root() / 'updates' / ('backup-' + time.strftime('%Y%m%d-%H%M%S'))
     backup.mkdir(parents=True, exist_ok=True)
     for name in (ILOADER_SETUP_NAME, ILOADER_RUNTIME_NAME):
         old = tools / name
         if old.is_file():
-            shutil.copy2(old, backup / name)
+            target = backup / 'tools' / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(old, target)
     shutil.copy2(setup_file['path'], tools / ILOADER_SETUP_NAME)
     replaced.append(ILOADER_SETUP_NAME)
+    replaced_paths = ['tools/' + ILOADER_SETUP_NAME]
     if runtime_file is not None:
         shutil.copy2(staging / ILOADER_RUNTIME_NAME, tools / ILOADER_RUNTIME_NAME)
         replaced.append(ILOADER_RUNTIME_NAME)
+        replaced_paths.append('tools/' + ILOADER_RUNTIME_NAME)
+
+    say('正在核对启动器原生校验…')
+    ok, report = verify_native_launcher(core.package_root())
+    if not ok:
+        say('原生校验未通过，正在还原替换前的文件…')
+        _restore_backup(core.package_root(), backup, replaced_paths)
+        raise UpdateError(
+            '替换 iLoader 后未通过启动器原生校验（状态：%s），已把文件还原，未完成更新。\n'
+            '本安装包的校验清单摘要随文件一起固定，单换 tools 里的文件无法通过校验；'
+            '请等待发布方打包带新清单的版本，或到官方发布页 %s 手动下载新版 iloader 单独运行。'
+            % (report.get('status'), info.get('release_url') or ILOADER_REPO))
 
     new_setup = {'bytes': (tools / ILOADER_SETUP_NAME).stat().st_size,
                  'sha256': hashlib.sha256((tools / ILOADER_SETUP_NAME).read_bytes()).hexdigest(),
@@ -386,7 +510,7 @@ def apply_iloader_update(info, *, progress=None, log=None):
     if runtime_file is not None:
         new_runtime = {'bytes': runtime_file['bytes'], 'sha256': runtime_file['sha256']}
     update_local_loader_manifest(info.get('latest'), setup=new_setup, runtime=new_runtime)
-    say('iLoader 已更新到 ' + str(info.get('latest')))
+    say('iLoader 已更新到 ' + str(info.get('latest')) + '，并通过启动器原生校验。')
     return {
         'kind': 'iloader',
         'version': info.get('latest'),
@@ -394,6 +518,7 @@ def apply_iloader_update(info, *, progress=None, log=None):
         'backup': str(backup),
         'runtime_updated': new_runtime is not None,
         'staging': str(staging),
+        'native_check': report,
     }
 
 
@@ -402,7 +527,14 @@ def _default_replace_names():
 
 
 def apply_app_update(bundle_info, *, progress=None, log=None, staging_root=None):
-    """Download the app update zip and replace the packaged (non-game) files."""
+    """Download the app update zip and replace the packaged (non-game) files.
+
+    The zip must carry a release-published SHA-256, a launcher whose embedded
+    manifest matches the new files, and a coherent file list. Everything is
+    replaced only after staging verification, and the new launcher's own --check
+    must pass afterwards; otherwise every file is restored and the update is
+    reported as not applied. game-files/ and private backups are never touched.
+    """
     def say(text):
         if log:
             log(text)
@@ -410,6 +542,9 @@ def apply_app_update(bundle_info, *, progress=None, log=None, staging_root=None)
     asset = (bundle_info or {}).get('bundle') or {}
     if not asset.get('url'):
         raise UpdateError('这个版本没有提供更新压缩包，无法自动更新。')
+    trusted = _trusted_sha256(asset)
+    if not trusted:
+        raise UpdateError('更新包缺少发布方提供的 SHA-256 摘要，无法安全下载。请到官方发布页手动下载。')
     root = core.package_root()
     staging = Path(staging_root) if staging_root else (root / 'updates' / ('app-' + str(bundle_info.get('latest') or 'new')))
     if staging.exists():
@@ -419,16 +554,20 @@ def apply_app_update(bundle_info, *, progress=None, log=None, staging_root=None)
     say('正在下载更新包…')
     downloaded = _download(
         asset['url'], staging / asset['name'],
-        expected_size=asset.get('size') or 0, expected_sha=_asset_digest(asset), progress=progress)
+        expected_size=asset.get('size') or 0, expected_sha=trusted, progress=progress)
 
-    say('正在解压更新包…')
+    say('正在解压并核对更新包…')
     unpack = staging / 'unpacked'
     unpack.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(downloaded['path']) as archive:
+        names = []
         for member in archive.namelist():
             name = member.replace('\\', '/')
-            if name.startswith('/') or '..' in name.split('/'):
+            if name.startswith('/') or name.startswith('../') or '/../' in '/'+name+'/' or ':' in name.split('/')[0]:
                 raise UpdateError('更新包里含有异常路径，已停止。')
+            names.append(name)
+        if not names:
+            raise UpdateError('更新包是空的，已停止。')
         archive.extractall(unpack)
 
     # allow a single top-level folder wrapper
@@ -437,6 +576,14 @@ def apply_app_update(bundle_info, *, progress=None, log=None, staging_root=None)
         source_root = entries[0]
     else:
         source_root = unpack
+
+    # A usable package must bring the launcher (its manifest pins the new files)
+    # and at least the installer binary; anything else is an incomplete package.
+    if not (source_root / LAUNCHER_NAME).is_file():
+        raise UpdateError('更新包不完整：缺少「%s」及其校验清单，替换后无法通过启动校验，已停止。'
+                          % LAUNCHER_NAME)
+    if not (source_root / 'Crow-iOS-Installer.exe').is_file() and not (source_root / '_internal').is_dir():
+        raise UpdateError('更新包不完整：缺少 Crow-iOS-Installer.exe 或 _internal，已停止。')
 
     plan = _default_replace_names()
     meta_path = source_root / 'update.json'
@@ -447,6 +594,8 @@ def apply_app_update(bundle_info, *, progress=None, log=None, staging_root=None)
                 plan = [str(x).replace('\\', '/').strip('/') for x in meta['replace']]
         except Exception:
             pass
+    if LAUNCHER_NAME not in plan:
+        plan.append(LAUNCHER_NAME)
 
     backup = root / 'updates' / ('backup-' + time.strftime('%Y%m%d-%H%M%S'))
     backup.mkdir(parents=True, exist_ok=True)
@@ -488,7 +637,17 @@ def apply_app_update(bundle_info, *, progress=None, log=None, staging_root=None)
             shutil.copy2(src, dst)
         applied.append(rel)
 
-    say('更新包已写入。重启安装器后生效。')
+    say('正在核对启动器原生校验…')
+    ok, report = verify_native_launcher(root)
+    if not ok:
+        say('原生校验未通过，正在还原替换前的文件…')
+        _restore_backup(root, backup, applied)
+        raise UpdateError(
+            '替换后未通过启动器原生校验（状态：%s），已把文件全部还原，未完成更新。\n'
+            '本安装包不会改写校验摘要来放行；请确认更新包来自 %s 并含配套的启动器清单。'
+            % (report.get('status'), APP_UPDATE_REPO))
+
+    say('更新包已写入并通过启动器原生校验。重启安装器后生效。')
     return {
         'kind': 'app',
         'version': bundle_info.get('latest'),
@@ -496,4 +655,5 @@ def apply_app_update(bundle_info, *, progress=None, log=None, staging_root=None)
         'backup': str(backup),
         'staging': str(staging),
         'restart_required': True,
+        'native_check': report,
     }
