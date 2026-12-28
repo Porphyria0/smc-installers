@@ -1,0 +1,10 @@
+Crow iOS Guided Installer 0.4.3 is GPL-3.0-or-later. See source/ for the corresponding code.
+The full package includes the public game IPA and expansion archive at the user's request. The update uses those files from an existing package. Their original rights remain with the original owners. No user's account, pairing or backup data is included.
+iLoader 2.4.5 is MIT licensed. Official source https://github.com/nab138/iloader/tree/v2.4.5 . The toolkit includes the official Windows x64 setup and the unmodified iLoader executable from the official Windows x64 MSI. Branding is retained with attribution. See sources/iLoader-PROVENANCE.json.
+SideStore official nightly: public upstream asset; its license, source archive and pinned provenance accompany the package.
+LocalDevVPN is not distributed in this package. The optional phone refresh guide is for existing installations only. Developer update: https://github.com/jkcoxson/LocalDevVPN
+The full package includes original Apple iTunes 12.13.11.1 and Microsoft WebView2/VC installers. The update locates these in an existing full package when needed. Their own installers handle licensing and consent.
+Python, Tcl/Tk, PyInstaller bootloader and bundled Python dependencies retain their respective licenses. Existing license texts and notices are in licenses/ and sources/.
+aria2 is retained as a legacy pinned helper, GPL-2.0-or-later; source archive and GPL notice accompany it. The guided local path does not use it or Google Drive.
+pymobiledevice3 11.45.0: GPL-3.0-or-later; source archive and notice accompany it.
+No Apple credentials, certificates, user device pairing records or game saves are part of this distribution.

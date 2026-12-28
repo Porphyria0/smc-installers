@@ -1,0 +1,23 @@
+[
+  {
+    "key": "apple",
+    "name": "iTunes64Setup.exe",
+    "source": "Existing Apple official full installer used in prior setup; Authenticode must be valid Apple Inc.",
+    "bytes": 202759648,
+    "sha256": "25b28905a81406a5edbf482f7f3ee4831a8641d32d29dceda5d1eb3e8d534c08"
+  },
+  {
+    "key": "webview",
+    "name": "MicrosoftEdgeWebView2RuntimeInstallerX64.exe",
+    "source_url": "https://go.microsoft.com/fwlink/?linkid=2124701",
+    "bytes": 214884560,
+    "sha256": "1c401b327fbc7bb9731b4e350a2194f083cbc3ede46508d52e1cae6610a39bea"
+  },
+  {
+    "key": "vcruntime",
+    "name": "VC_redist.x64.exe",
+    "source_url": "https://aka.ms/vc14/vc_redist.x64.exe",
+    "bytes": 18731856,
+    "sha256": "843068991daaa1f73ad9f6239bce4d0f6a07a51f18c37ea2a867e9beca71295c"
+  }
+]

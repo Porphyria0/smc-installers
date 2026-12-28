@@ -1,0 +1,30 @@
+{
+  "version": "2.4.5",
+  "verified_date": "2026-12-16",
+  "official_release": "https://github.com/nab138/iloader/releases/tag/v2.4.5",
+  "published_digests": "https://github.com/nab138/iloader/releases/expanded_assets/v2.4.5",
+  "source": "https://github.com/nab138/iloader/tree/v2.4.5",
+  "license": {
+    "package_path": "licenses/iloader-MIT.txt",
+    "url": "https://raw.githubusercontent.com/nab138/iloader/v2.4.5/LICENSE",
+    "sha256": "c6e929e3490b6475e382b4f74aaddd068deb3bf27cca2109821591e692dfcb3b"
+  },
+  "setup": {
+    "package_path": "tools/iloader-windows-x64.exe",
+    "url": "https://github.com/nab138/iloader/releases/download/v2.4.5/iloader-windows-x64.exe",
+    "bytes": 6272185,
+    "sha256": "5aa357186a9dee86d3e52e876f38e1d33fd1f17add33aa4780129abdc221e833",
+    "authenticode": "NotSigned"
+  },
+  "runtime": {
+    "package_path": "tools/iloader-runtime-windows-x64.exe",
+    "bytes": 25065984,
+    "sha256": "d08776b9175cc4efcb90f03f3e33e0a72c5aea9a3c22c27477ed1f151b642448",
+    "authenticode": "NotSigned",
+    "unchanged_member_path": "iloader.exe",
+    "cabinet_member": "Path",
+    "msi_url": "https://github.com/nab138/iloader/releases/download/v2.4.5/iloader-windows-x64.msi",
+    "msi_bytes": 9244672,
+    "msi_sha256": "362226d37094548adffcba5e986281cdc67b3a535e80e8e5a0c615f3e5b45ec9"
+  }
+}

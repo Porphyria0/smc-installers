@@ -1,0 +1,442 @@
+"""USB-only device operations, explicitly bound to a selected device and app."""
+from contextlib import asynccontextmanager
+import asyncio
+import hashlib
+from pathlib import Path
+import time
+import uuid
+import zipfile
+import zlib
+
+from core import (BLOCK, GAME_PREFIX, STORE_PREFIX, SetupError, inspect_expansions,
+                  pure_remote_pairing, signed_bundle, game_bundle)
+
+
+async def rpc(awaitable):
+    return await asyncio.wait_for(awaitable, timeout=45)
+
+
+async def devices():
+    from pymobiledevice3.usbmux import list_devices
+    rows = await rpc(list_devices())
+    return sorted({r.serial for r in rows if r.connection_type == 'USB'})
+
+
+@asynccontextmanager
+async def connect(serial):
+    if type(serial) is not str or not serial:
+        raise SetupError('请先检测并选择 USB 设备。')
+    from pymobiledevice3.lockdown import create_using_usbmux
+    client = await rpc(create_using_usbmux(serial=serial, autopair=False, connection_type='USB'))
+    try:
+        if client.udid != serial or not client.paired:
+            raise SetupError('设备不匹配或尚未信任。请确认连接的是所选设备并解锁。如果设备弹出“信任此电脑”，请点“信任”并输入锁屏密码。若电脑弹出 iTunes 提示，按提示完成后回到向导重新检测。')
+        yield client
+    finally:
+        await client.close()
+
+
+async def applications(serial):
+    from pymobiledevice3.services.installation_proxy import InstallationProxyService
+    async with connect(serial) as client:
+        async with InstallationProxyService(client) as proxy:
+            rows = await rpc(proxy.browse(options={'ApplicationType': 'User'}, attributes=[
+                'CFBundleIdentifier', 'CFBundleDisplayName', 'CFBundleShortVersionString',
+                'CFBundleVersion', 'UIFileSharingEnabled', 'LSSupportsOpeningDocumentsInPlace',
+                'UISupportsDocumentBrowser']))
+        return {'os': client.product_version, 'apps': [r for r in rows if
+                str(r.get('CFBundleIdentifier', '')).startswith((GAME_PREFIX, STORE_PREFIX))]}
+
+
+async def inspect_device(serial):
+    """Read only install-relevant app metadata; never export the full installed-app list."""
+    from pymobiledevice3.services.installation_proxy import InstallationProxyService
+    async with connect(serial) as client:
+        async with InstallationProxyService(client) as proxy:
+            rows = await rpc(proxy.browse(options={'ApplicationType':'User'}, attributes=[
+                'CFBundleIdentifier','CFBundleDisplayName','CFBundleShortVersionString',
+                'CFBundleVersion','UIFileSharingEnabled','LSSupportsOpeningDocumentsInPlace',
+                'UISupportsDocumentBrowser']))
+        return {'name': await rpc(client.get_value(key='DeviceName')), 'os':client.product_version,
+                'apps':[r for r in rows if r.get('CFBundleIdentifier') == GAME_PREFIX or str(r.get('CFBundleIdentifier','')).startswith((GAME_PREFIX+'.',STORE_PREFIX+'.'))],
+                'local_vpn_installed':any(r.get('CFBundleIdentifier')=='com.jkcoxson.LocalDevVPN' for r in rows)}
+
+
+async def verify_assets_present(context, serial, bundle):
+    """Quick post-signing presence/size check; does not claim to rehash all resource bytes."""
+    game_bundle(bundle)
+    from pymobiledevice3.services.house_arrest import HouseArrestService
+    async with connect(serial) as client:
+        await validate_game(client,bundle,context.manifest)
+        async with await HouseArrestService.create(client,bundle) as app:
+            for row in context.manifest['expansion_files']:
+                if await regular_file(app,'/Documents/extend/'+row['relative']) != row['bytes']:
+                    raise SetupError('资源文件缺少或大小不符；请先完成游戏资源导入。')
+    return len(context.manifest['expansion_files'])
+
+
+async def validate_game(client, bundle, manifest):
+    from pymobiledevice3.services.installation_proxy import InstallationProxyService
+    game_bundle(bundle)
+    async with InstallationProxyService(client) as proxy:
+        rows = await rpc(proxy.browse(options={'ApplicationType': 'User'}, attributes=[
+            'CFBundleIdentifier', 'CFBundleShortVersionString', 'CFBundleVersion', 'UIFileSharingEnabled',
+            'LSSupportsOpeningDocumentsInPlace', 'UISupportsDocumentBrowser']))
+    matches = [r for r in rows if r.get('CFBundleIdentifier') == bundle]
+    if len(matches) != 1:
+        raise SetupError('未能唯一确认所选游戏。请保留旧游戏，重新检测并选择正确版本。')
+    app = matches[0]
+    if str(app.get('CFBundleShortVersionString')) != manifest['app_version'] or str(app.get('CFBundleVersion')) != manifest['app_build']:
+        raise SetupError('目标应用版本或构建号不符；请使用本包 game-files 中的 Crow 兼容 IPA 安装，保留旧游戏和存档。')
+    if app.get('UIFileSharingEnabled') is not True:
+        raise SetupError('设备未确认这份游戏已开启文件共享。请先看「开启文件访问」，不要卸载旧游戏。')
+    return app
+
+
+async def check_account_location(serial, bundle, manifest):
+    """Revalidate the chosen app and inspect metadata only. No backup, journal or file read."""
+    from pymobiledevice3.services.house_arrest import HouseArrestService
+    from pymobiledevice3.exceptions import AfcFileNotFoundError
+    game_bundle(bundle)
+    async with connect(serial) as client:
+        row = await validate_game(client, bundle, manifest)
+        visible = (row.get('LSSupportsOpeningDocumentsInPlace') is True
+                   or row.get('UISupportsDocumentBrowser') is True)
+        async with await rpc(HouseArrestService.create(client, bundle, documents_only=True)) as app:
+            try:
+                info = await rpc(app.stat('/Documents/smc_login.json'))
+            except AfcFileNotFoundError:
+                return 'not_seen', visible
+            if info.get('st_ifmt') != 'S_IFREG' or int(info.get('st_size', 0)) <= 0:
+                return 'unexpected', visible
+            return 'present', visible
+
+
+async def regular_file(app, name, maximum=None):
+    meta = await rpc(app.stat(name))
+    if meta.get('st_ifmt') != 'S_IFREG' or (maximum is not None and int(meta['st_size']) > maximum):
+        raise SetupError('目标文件类型或大小异常，已停止。')
+    return int(meta['st_size'])
+
+
+async def free_space(app, required):
+    info = await rpc(app.get_device_info())
+    available = info.get('FSFreeBytes')
+    if available is None:
+        raise SetupError('无法确认设备剩余空间，未开始写入。')
+    if int(available) < required + 128 * 1024**2:
+        raise SetupError(f'设备剩余空间不足，本步骤还需约 {required / 1024**3:.1f} GB，另留 128 MB。')
+
+
+async def read_hash(context, app, path, size):
+    if await regular_file(app, path) != size:
+        raise SetupError('USB 文件大小不符。')
+    handle = await rpc(app.fopen(path, 'r'))
+    digest = hashlib.sha256()
+    done = 0
+    try:
+        while done < size:
+            context.check()
+            block = await rpc(app.fread(handle, min(BLOCK, size - done)))
+            if not block or len(block) > size - done:
+                raise SetupError('USB 读回未完成。')
+            digest.update(block)
+            done += len(block)
+            context.emit(f'USB 读回校验：{done / 1024**2:.0f}/{size / 1024**2:.0f} MB', done / max(1, size))
+    finally:
+        await rpc(app.fclose(handle))
+    return digest.hexdigest()
+
+
+def account_history(journal):
+    """Keep preservation evidence per device AND app across phase-slot changes."""
+    history=dict(journal.get('account_baselines',{}))
+    for phase in ('preinstall_account_backup','pretransfer_account_backup'):
+        row=journal.get(phase,{})
+        if row.get('present') and row.get('device') and row.get('bundle'):
+            key=hashlib.sha256((row['device']+'|'+row['bundle']).encode()).hexdigest()
+            history.setdefault(key,row)
+    return history
+
+
+async def read_login_file(context, app):
+    """Read only the selected login file, with a finite byte count and two matching stats."""
+    remote = '/Documents/smc_login.json'
+    size = await regular_file(app, remote, 1024**2)
+    if size <= 0:
+        raise SetupError('账号文件为空或大小异常，已停止。请保留原游戏和备份。')
+    context.check()
+    handle = await rpc(app.fopen(remote, 'r'))
+    try:
+        data = bytearray()
+        while len(data) < size:
+            context.check()
+            left = min(65536, size - len(data))
+            block = await rpc(app.fread(handle, left))
+            if not isinstance(block, (bytes, bytearray)) or not 0 < len(block) <= left:
+                raise SetupError('账号文件读取不完整，已停止。请保留原游戏和备份。')
+            data.extend(block)
+    finally:
+        await rpc(app.fclose(handle))
+    if len(data) != size or await regular_file(app, remote, 1024**2) != size:
+        raise SetupError('账号文件大小发生变化，已停止。请彻底退出游戏再检查。')
+    context.check()
+    return bytes(data)
+
+
+async def backup_account(context, serial, bundle, app, phase):
+    import json
+    journal = json.loads(context.journal.read_text(encoding='utf-8')) if context.journal.exists() else {}
+    history=account_history(journal)
+    prior_rows = [*history.values(),*[journal.get(key,{}) for key in {phase,'preinstall_account_backup','pretransfer_account_backup'}]]
+    prior_rows = [row for row in prior_rows if row.get('present') and row.get('device') == serial and row.get('bundle') == bundle]
+    remote = '/Documents/smc_login.json'
+    if not await rpc(app.exists(remote)):
+        if prior_rows:
+            raise SetupError('此前已备份过这个游戏的账号，但现在设备上找不到账号文件。已保留原备份和校验记录，请先确认应用与存档，不继续覆盖。')
+        result = {'present': False, 'device': serial, 'bundle': bundle}
+        context.save(account_baselines=history,**{phase: result})
+        return result
+    content = await read_login_file(context, app)
+    current_sha = hashlib.sha256(content).hexdigest()
+    if any(row.get('sha256') != current_sha for row in prior_rows):
+        raise SetupError('当前账号文件与此前保存的账号摘要不同。已保留原备份和记录，请先确认账号变化，不自动把新文件当成原账号。')
+    # A fresh private path, never included in distributable packages or diagnostic exports.
+    root = getattr(context,'backup_directory',context.directory / 'private-backups') / (time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8])
+    root.mkdir(parents=True, exist_ok=False)
+    target = root / 'smc_login.json'
+    with target.open('xb') as stream:
+        stream.write(content)
+        stream.flush()
+    if target.read_bytes() != content:
+        raise SetupError('本机账号备份回读不一致，未开始后续写入。')
+    result = {'present': True, 'device': serial, 'bundle': bundle, 'path': str(target),
+              'sha256': hashlib.sha256(content).hexdigest()}
+    key=hashlib.sha256((serial+'|'+bundle).encode()).hexdigest()
+    history[key]=result
+    context.save(account_baselines=history,**{phase: result})
+    context.emit('账号已备份到本机 private-backups；不会上传或写入公开日志。')
+    return result
+
+
+async def backup_before_install(context, serial, bundle):
+    game_bundle(bundle)
+    from pymobiledevice3.services.house_arrest import HouseArrestService
+    async with connect(serial) as client:
+        await validate_game(client, bundle, context.manifest)
+        context.check()
+        async with await rpc(HouseArrestService.create(client, bundle, documents_only=True)) as app:
+            return await backup_account(context, serial, bundle, app, 'preinstall_account_backup')
+
+
+async def verify_install(context, serial, bundle, *, require_backup=False):
+    from pymobiledevice3.services.house_arrest import HouseArrestService
+    import json
+    async with connect(serial) as client:
+        await validate_game(client, bundle, context.manifest)
+        old = json.loads(context.journal.read_text(encoding='utf-8')) if context.journal.exists() else {}
+        history=account_history(old)
+        key=hashlib.sha256((serial+'|'+bundle).encode()).hexdigest()
+        # account_history already migrates legacy phase rows by device AND app.
+        baseline = history.get(key,{})
+        if require_backup and baseline.get('present') is not True:
+            raise SetupError('没有找到本机对应的账号备份记录，未确认续签结果。请保留原游戏。')
+        if baseline.get('present'):
+            if baseline.get('device') != serial or baseline.get('bundle') != bundle:
+                raise SetupError('安装后的设备/应用与安装前备份不一致。请保持同一 Apple 账户和应用标识。')
+            async with await rpc(HouseArrestService.create(client, bundle, documents_only=True)) as app:
+                if not await rpc(app.exists('/Documents/smc_login.json')):
+                    raise SetupError('原账号文件未找到；已保留备份，请先确认应用标识，勿创建新角色。')
+                raw = await read_login_file(context, app)
+                if hashlib.sha256(raw).hexdigest() != baseline['sha256']:
+                    raise SetupError('账号文件与安装前不同，已停止；请检查本机备份，不会自动覆盖账号。')
+    context.save(installation_verified=True, selected_device=serial, game_bundle=bundle)
+    context.emit('已核对目标应用版本、构建号及账号保留情况。', 1)
+
+
+async def transfer_expansions(context, serial, bundle, app):
+    """Accept a connected AFC-compatible object; shared by production and fault tests."""
+    archive_path = context.verify(context.manifest['artifacts'][1])
+    with zipfile.ZipFile(archive_path) as archive:
+        entries = inspect_expansions(archive, context.manifest)
+        await free_space(app, sum(e.file_size for e in entries.values()))
+        await backup_account(context, serial, bundle, app, 'pretransfer_account_backup')
+        stamp = time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8]
+        stage = '/Documents/extend.crows-staging-' + stamp
+        backup = '/Documents/extend.crows-backup-' + stamp
+        target = '/Documents/extend'
+        await rpc(app.makedirs(stage))
+        context.save(resource_transfer={'device': serial, 'bundle': bundle, 'stage': stage,
+                                       'backup': backup, 'phase': 'copying', 'verified_files': 0})
+        total = len(entries)
+        for i, (name, entry) in enumerate(entries.items()):
+            context.check()
+            remote = stage + '/' + name
+            handle = await rpc(app.fopen(remote, 'w'))
+            written = 0
+            try:
+                with archive.open(entry) as stream:
+                    while block := stream.read(BLOCK):
+                        context.check()
+                        await rpc(app.fwrite(handle, block))
+                        written += len(block)
+                        context.emit(f'导入 {i + 1}/{total}：{name} {written / 1024**2:.0f}/{entry.file_size / 1024**2:.0f} MB', (i + written / max(1, entry.file_size)) / total)
+            finally:
+                await rpc(app.fclose(handle))
+            if written != entry.file_size or await regular_file(app, remote) != entry.file_size:
+                raise SetupError('扩展文件传输大小不符，旧资源尚未替换。')
+            handle = await rpc(app.fopen(remote, 'r'))
+            crc = 0
+            done = 0
+            try:
+                while done < entry.file_size:
+                    context.check()
+                    block = await rpc(app.fread(handle, min(BLOCK, entry.file_size - done)))
+                    if not block or len(block) > entry.file_size - done:
+                        raise SetupError('扩展资源 USB 读回中断，旧资源尚未替换。')
+                    crc = zlib.crc32(block, crc)
+                    done += len(block)
+                    context.emit(f'读回 {i + 1}/{total}：{name} {done / 1024**2:.0f}/{entry.file_size / 1024**2:.0f} MB', (i + done / max(1, entry.file_size)) / total)
+            finally:
+                await rpc(app.fclose(handle))
+            if (crc & 0xFFFFFFFF) != entry.CRC:
+                raise SetupError('扩展资源 USB CRC 不符，旧资源尚未替换。')
+        context.check()
+        # Persist all paths BEFORE moving the old folder; the recovery button covers a process crash.
+        receipt = {'device': serial, 'bundle': bundle, 'stage': stage, 'backup': backup,
+                   'phase': 'activation_prepared', 'verified_files': total}
+        context.save(resource_transfer=receipt)
+        moved_old = False
+        if await rpc(app.exists(target)):
+            if (await rpc(app.stat(target))).get('st_ifmt') != 'S_IFDIR':
+                raise SetupError('现有 extend 不是普通目录，未替换。')
+            await rpc(app.rename(target, backup))
+            moved_old = True
+        try:
+            # Deliberately no cancellation point inside this short activation transaction.
+            await rpc(app.rename(stage, target))
+        except BaseException:
+            if moved_old and not await rpc(app.exists(target)) and await rpc(app.exists(backup)):
+                await rpc(app.rename(backup, target))
+            raise
+        receipt['phase'] = 'activated'
+        receipt['old_extend_retained'] = moved_old
+        context.save(resource_transfer=receipt)
+        context.emit(f'{total} 项扩展资源均已读回校验并激活；旧资源目录已保留。', 1)
+
+
+async def install_resources(context, serial, bundle):
+    from pymobiledevice3.services.house_arrest import HouseArrestService
+    async with connect(serial) as client:
+        await validate_game(client, bundle, context.manifest)
+        async with await HouseArrestService.create(client, bundle) as app:
+            await ensure_no_pending_activation(context, serial, bundle, app)
+            await transfer_expansions(context, serial, bundle, app)
+
+
+def pending_record(context, serial, bundle):
+    import json
+    data = json.loads(context.journal.read_text(encoding='utf-8')) if context.journal.exists() else {}
+    row = data.get('resource_transfer', {})
+    if row.get('phase') != 'activation_prepared':
+        return None
+    if row.get('device') != serial or row.get('bundle') != bundle:
+        raise SetupError('待恢复记录属于另一设备/应用，请先选择原设备与原应用。')
+    # Journal path strings never grant arbitrary remote filesystem access.
+    for key, prefix in (('backup', '/Documents/extend.crows-backup-'), ('stage', '/Documents/extend.crows-staging-')):
+        value = row.get(key, '')
+        suffix = value.removeprefix(prefix)
+        if not value.startswith(prefix) or not suffix or any(c not in '0123456789abcdef-' for c in suffix):
+            raise SetupError('恢复记录路径无效，未操作设备目录。')
+    return row
+
+
+async def ensure_no_pending_activation(context, serial, bundle, app):
+    row = pending_record(context, serial, bundle)
+    if row and not await rpc(app.exists('/Documents/extend')) and await rpc(app.exists(row['backup'])):
+        raise SetupError('上次激活被中断；请先点击“恢复中断前的资源目录”。')
+
+
+async def recover_activation(context, serial, bundle):
+    from pymobiledevice3.services.house_arrest import HouseArrestService
+    game_bundle(bundle)
+    row = pending_record(context, serial, bundle)
+    if not row:
+        raise SetupError('没有需要恢复的激活记录。')
+    async with connect(serial) as client:
+        await validate_game(client, bundle, context.manifest)
+        async with await HouseArrestService.create(client, bundle) as app:
+            await recover_with_app(context, app, row)
+
+
+async def recover_with_app(context, app, row):
+    target = '/Documents/extend'
+    if await rpc(app.exists(target)):
+        context.emit('当前 extend 目录存在；未移动或删除任何目录，请检测资源。')
+        return
+    if not await rpc(app.exists(row['backup'])) or (await rpc(app.stat(row['backup']))).get('st_ifmt') != 'S_IFDIR':
+        raise SetupError('旧资源备份目录不存在或类型不符，未执行恢复。')
+    await rpc(app.rename(row['backup'], target))
+    context.save(resource_transfer={**row, 'phase': 'old_restored'})
+    context.emit('已恢复中断前的资源目录，暂存资源仍保留。')
+
+
+async def prepare_pairing(context, serial, bundle):
+    from pymobiledevice3.services.house_arrest import HouseArrestService
+    signed_bundle(bundle, STORE_PREFIX)
+    async with connect(serial) as client:
+        async with await HouseArrestService.create(client, bundle) as app:
+            source = '/Documents/PairingFile_RemoteRP.plist'
+            if not await rpc(app.exists(source)):
+                raise SetupError('SideStore 内还没有这台设备的配对文件。请在 iLoader 点击“管理配对文件”，再点 SideStore 旁边的“放置”，回来重试。')
+            await regular_file(app, source, 65536)
+            raw = await rpc(app.get_file_contents(source))
+            encoded = pure_remote_pairing(raw)
+            target = '/Documents/RemotePairing-Only.mobiledevicepairing'
+            if await rpc(app.exists(target)):
+                await regular_file(app, target, 65536)
+                if await rpc(app.get_file_contents(target)) != encoded:
+                    raise SetupError('已有不同的纯远程配对文件，未覆盖；请在 SideStore 确认当前配对来源。')
+            else:
+                await rpc(app.set_file_contents(target, encoded))
+            if await rpc(app.get_file_contents(target)) != encoded or await rpc(app.get_file_contents(source)) != raw:
+                raise SetupError('配对文件回读失败。')
+    context.save(pairing_export_prepared=True, sidestore_bundle=bundle)
+    context.emit('纯 RP 配对文件已放入同一个 SideStore 容器；原文件及密钥不变，未导出到电脑。', 1)
+
+
+async def stage_sidestore_ipa(context, serial, bundle):
+    from pymobiledevice3.services.house_arrest import HouseArrestService
+    signed_bundle(bundle, STORE_PREFIX)
+    descriptor = context.manifest['compatible']
+    path = context.verify(descriptor)
+    async with connect(serial) as client:
+        async with await HouseArrestService.create(client, bundle) as app:
+            target = '/Documents/' + path.name
+            if await rpc(app.exists(target)):
+                if await read_hash(context, app, target, descriptor['bytes']) != descriptor['sha256']:
+                    raise SetupError('SideStore 中有不同的同名 IPA，未覆盖。')
+                context.emit('SideStore 中的兼容 IPA 已核对一致。', 1)
+                return
+            await free_space(app, descriptor['bytes'])
+            stage = target + '.partial-' + uuid.uuid4().hex
+            handle = await rpc(app.fopen(stage, 'w'))
+            digest = hashlib.sha256()
+            done = 0
+            try:
+                with path.open('rb') as stream:
+                    while block := stream.read(BLOCK):
+                        context.check()
+                        digest.update(block)
+                        await rpc(app.fwrite(handle, block))
+                        done += len(block)
+                        context.emit(f'复制兼容 IPA：{done / 1024**2:.0f}/{descriptor["bytes"] / 1024**2:.0f} MB', done / descriptor['bytes'])
+            finally:
+                await rpc(app.fclose(handle))
+            if done != descriptor['bytes'] or digest.hexdigest() != descriptor['sha256']:
+                raise SetupError('传输时源文件摘要不符，未激活暂存 IPA。')
+            if await read_hash(context, app, stage, descriptor['bytes']) != descriptor['sha256']:
+                raise SetupError('IPA 的 USB 读回校验失败。')
+            await rpc(app.rename(stage, target))
+    context.save(sidestore_ipa_transferred=True, sidestore_bundle=bundle)
+    context.emit('兼容 IPA 已放入 SideStore 并通过完整 SHA-256 读回校验。', 1)

@@ -1,0 +1,186 @@
+{
+  "schema": 1,
+  "verified_date": "2026-10-27",
+  "iloader_verified_date": "2026-12-16",
+  "app_version": "1.0.18257",
+  "app_build": "2062603",
+  "sources": [
+    "https://drive.google.com/file/d/102TDy89g_7lWajjFxIOgkaJpgAAKAybQ/view",
+    "https://github.com/nab138/iloader/releases/tag/v2.4.5",
+    "https://docs.sidestore.io/docs/installation/install"
+  ],
+  "artifacts": [
+    {
+      "name": "SMC-Crow-Offline.ipa",
+      "bytes": 3768109204,
+      "sha256": "06763d634c987a7989d99ec2c4ac873ec80e954d80d9a1dfb6016d00f5abc166",
+      "drive_id": "1cj2ZHcHY5C-B4ff4L-fD-0ZhgCJQncI7"
+    },
+    {
+      "name": "extend.zip",
+      "bytes": 3396628875,
+      "sha256": "f24eb3394ec55240c8890e7585fcead77ad304db79ab9c265127871e3db40f39",
+      "drive_id": "1XkHKEAQcN0-U-f4jzN-_6zEhBBTp1mjB"
+    }
+  ],
+  "compatible": {
+    "name": "SMC-Crow-Offline-SideStore.ipa",
+    "bytes": 3861345814,
+    "sha256": "090d43d20ebc0627d6a3acf1b86eb974320d107addc1242db3883ce9698d2b21"
+  },
+  "expansion_files": [
+    {
+      "relative": "ext_config_audio.config",
+      "bytes": 127,
+      "crc32": "a2df0118"
+    },
+    {
+      "relative": "ext_config_kongdao_scene.config",
+      "bytes": 167,
+      "crc32": "567aeb14"
+    },
+    {
+      "relative": "ext_config_pve.config",
+      "bytes": 126,
+      "crc32": "44440ace"
+    },
+    {
+      "relative": "ext_config_pve2.config",
+      "bytes": 126,
+      "crc32": "af71eadc"
+    },
+    {
+      "relative": "ext_config_pve3.config",
+      "bytes": 126,
+      "crc32": "ae785fcb"
+    },
+    {
+      "relative": "ext_config_skin.config",
+      "bytes": 309,
+      "crc32": "68eb701e"
+    },
+    {
+      "relative": "ext_config_video.config",
+      "bytes": 196,
+      "crc32": "a8a55cb7"
+    },
+    {
+      "relative": "ext_using.config",
+      "bytes": 66,
+      "crc32": "83ece0fc"
+    },
+    {
+      "relative": "res_ext_audio_compatible_1_2055942.npk",
+      "bytes": 203152496,
+      "crc32": "a3b4d3f4"
+    },
+    {
+      "relative": "res_ext_kongdao_scene_compatible_1_2055942.npk",
+      "bytes": 221404872,
+      "crc32": "9a5bc4a7"
+    },
+    {
+      "relative": "res_ext_kongdao_scene_compatible_2_2055942.npk",
+      "bytes": 221023680,
+      "crc32": "150bf52c"
+    },
+    {
+      "relative": "res_ext_pve2_compatible_1_2055942.npk",
+      "bytes": 198550996,
+      "crc32": "633a3bc1"
+    },
+    {
+      "relative": "res_ext_pve3_compatible_1_2055942.npk",
+      "bytes": 160901100,
+      "crc32": "a913b53b"
+    },
+    {
+      "relative": "res_ext_pve_compatible_1_2055942.npk",
+      "bytes": 128918552,
+      "crc32": "29f4555b"
+    },
+    {
+      "relative": "res_ext_skin_compatible_1_2055942.npk",
+      "bytes": 269523260,
+      "crc32": "9a519010"
+    },
+    {
+      "relative": "res_ext_skin_compatible_2_2055942.npk",
+      "bytes": 270803604,
+      "crc32": "e8c616f2"
+    },
+    {
+      "relative": "res_ext_skin_compatible_3_2055942.npk",
+      "bytes": 269730776,
+      "crc32": "2b59ce95"
+    },
+    {
+      "relative": "res_ext_skin_compatible_4_2055942.npk",
+      "bytes": 269319228,
+      "crc32": "fe27d758"
+    },
+    {
+      "relative": "res_ext_skin_compatible_5_2055942.npk",
+      "bytes": 268489696,
+      "crc32": "cf14679a"
+    },
+    {
+      "relative": "res_ext_skin_compatible_6_2055942.npk",
+      "bytes": 266427912,
+      "crc32": "0753761d"
+    },
+    {
+      "relative": "res_ext_skin_compatible_7_2055942.npk",
+      "bytes": 267273276,
+      "crc32": "618a629b"
+    },
+    {
+      "relative": "res_ext_video_compatible_1_2055942.npk",
+      "bytes": 249935988,
+      "crc32": "278e070f"
+    },
+    {
+      "relative": "res_ext_video_compatible_2_2055942.npk",
+      "bytes": 254569528,
+      "crc32": "b9c56723"
+    },
+    {
+      "relative": "res_ext_video_compatible_3_2055942.npk",
+      "bytes": 228911916,
+      "crc32": "ddaf94df"
+    }
+  ],
+  "tools": {
+    "iloader": {
+      "name": "iloader-windows-x64.exe",
+      "bytes": 6272185,
+      "sha256": "5aa357186a9dee86d3e52e876f38e1d33fd1f17add33aa4780129abdc221e833",
+      "version": "2.4.5",
+      "url": "https://github.com/nab138/iloader/releases/download/v2.4.5/iloader-windows-x64.exe"
+    },
+    "iloader_runtime": {
+      "name": "iloader-runtime-windows-x64.exe",
+      "bytes": 25065984,
+      "sha256": "d08776b9175cc4efcb90f03f3e33e0a72c5aea9a3c22c27477ed1f151b642448",
+      "version": "2.4.5",
+      "extracted_from": {
+        "url": "https://github.com/nab138/iloader/releases/download/v2.4.5/iloader-windows-x64.msi",
+        "bytes": 9244672,
+        "sha256": "362226d37094548adffcba5e986281cdc67b3a535e80e8e5a0c615f3e5b45ec9",
+        "path": "iloader.exe",
+        "cabinet_member": "Path"
+      }
+    },
+    "aria2": {
+      "name": "aria2c.exe",
+      "bytes": 5649408,
+      "sha256": "be2099c214f63a3cb4954b09a0becd6e2e34660b886d4c898d260febfe9d70c2"
+    },
+    "sidestore": {
+      "bytes": 30681634,
+      "sha256": "3423b6296158713d9497cd6c0816c3214e2369abf40d772e1249d7c2096316fc",
+      "name": "SideStore-Nightly.ipa",
+      "version": "0.7.0-20261027.1507+cd260851"
+    }
+  }
+}
