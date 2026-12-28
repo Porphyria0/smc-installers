@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import concurrent.futures
 from contextlib import contextmanager
+import gc
 import hashlib
 from html.parser import HTMLParser
 import json
@@ -56,6 +57,28 @@ def load_manifest():
 
 def compact_package():
     return (package_root() / '小更新使用说明.txt').is_file()
+
+
+def start_worker(target):
+    """Run target() on a daemon worker thread with cyclic GC disabled.
+
+    tkinter Variable.__del__ calls into Tcl; if such a finalizer happens to run
+    on a worker thread while the main thread is inside the Tk event loop, both
+    threads deadlock. Keeping collection off the worker threads avoids that."""
+    def guarded():
+        enabled=gc.isenabled()
+        gc.disable()
+        try:
+            return target()
+        finally:
+            if enabled:gc.enable()
+    threading.Thread(target=guarded,daemon=True).start()
+
+
+def main_thread_collect():
+    """Run a garbage collection on the main/Tk thread (safe for tkinter finalizers)."""
+    try:gc.collect()
+    except Exception:pass
 
 
 def locate_game_files(folder):

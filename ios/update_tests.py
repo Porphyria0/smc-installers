@@ -352,6 +352,18 @@ class UpdateTests(unittest.TestCase):
         with self.assertRaises(core.SetupError):
             device.build_account_backup(b'')
 
+    def test_save_bridge_page_is_bundled_offline(self):
+        page = guided.save_bridge_page()
+        self.assertIsNotNone(page, '随包 docs/SMC-Save-Bridge-offline.html 缺失')
+        text = page.read_text(encoding='utf-8', errors='replace')
+        self.assertIn(guided.SAVE_BRIDGE_TITLE, text)
+        self.assertIn('卟啉君', text)
+        # fully offline page: no external scripts, stylesheets or XHR
+        for marker in ('<script src=', '<link rel="stylesheet"', 'XMLHttpRequest', 'fetch('):
+            self.assertNotIn(marker, text)
+        # opening it must resolve to a real .html file
+        self.assertEqual(page.suffix.lower(), '.html')
+
     def test_account_export_requires_unambiguous_login_file(self):
         from tests import FakeAfc
         content = b'{"username":"player-a","token":"t0ken","udid":"0000"}'
@@ -526,6 +538,8 @@ def check_account():
               sample(CFBundleIdentifier=core.GAME_PREFIX+'.OLD',CFBundleShortVersionString='1.0.18000',CFBundleVersion='1')]
         if 'act_backup' not in app.home_actions:
             errors.append('home:no-account-backup-action')
+        if 'act_bridge' not in app.home_actions:
+            errors.append('home:no-save-bridge-action')
 
         def pump(ms):
             end=time.time()+ms/1000.0
@@ -548,7 +562,8 @@ def check_account():
             errors.append('initial-buttons-not-disabled')
         # layout: key controls must be mapped and not clipped
         for name,widget in (('scan',dialog.scan_btn),('choice',dialog.choice),('export',dialog.export_btn),
-                            ('import',dialog.import_btn),('undo',dialog.undo_btn),('close',dialog.close_btn)):
+                            ('import',dialog.import_btn),('undo',dialog.undo_btn),('bridge',dialog.bridge_btn),
+                            ('close',dialog.close_btn)):
             if not widget.winfo_ismapped() or widget.winfo_height()+2<widget.winfo_reqheight():
                 errors.append('layout-height:'+name)
             if not isinstance(widget,ttk.Combobox) and widget.winfo_width()+2<widget.winfo_reqwidth():
@@ -556,6 +571,12 @@ def check_account():
         if dialog.message.winfo_height()<24:errors.append('layout-message')
         if dialog.window.winfo_height()+2<dialog.window.winfo_reqheight():
             errors.append(f"layout-window:{dialog.window.winfo_reqheight()}>{dialog.window.winfo_height()}")
+        # the bundled save-bridge page opens from the dialog in the user browser
+        opened=[]
+        with patch.object(guided.os,'startfile',side_effect=lambda p:opened.append(str(p))):
+            dialog.bridge_btn.invoke()
+        if not opened or 'SMC-Save-Bridge-offline.html' not in opened[0]:errors.append('bridge:not-opened')
+        if not opened or not Path(opened[0]).is_file():errors.append('bridge:missing-file')
 
         async def fake_scan():
             return 'A'*40, [dict(r) for r in rows]

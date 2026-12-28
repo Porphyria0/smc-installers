@@ -183,5 +183,5 @@
       "version": "0.7.0-20261027.1507+cd260851"
     }
   },
-  "revision": "iLoader 2.4.8; dark mecha HUD interface; click feedback; mecha cut-in page transitions with selectable/custom backgrounds; read-only device status panel with minimum-requirement and storage checks; account backup export/import as plain smc_login.json (account switching); first-launch guide; step fixes. Original by 卟啉君; modified by 王八、寒枭."
+  "revision": "iLoader 2.4.8; dark mecha HUD interface; click feedback; mecha cut-in page transitions with selectable/custom backgrounds; read-only device status panel with minimum-requirement and storage checks; account backup export/import as plain smc_login.json (account switching) with bundled offline 存档中转站 cross-platform converter page; first-launch guide; step fixes. Original by 卟啉君; modified by 王八、寒枭."
 }

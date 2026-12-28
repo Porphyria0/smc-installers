@@ -35,6 +35,22 @@ CREATOR_SUPPORT=(
     '如果教程帮到了你，欢迎点赞、投币、关注。主页如有「充电」入口，也可以自愿打赏支持原创作者。\n'
     '安装器和教程免费使用。现在打开个人空间吗？'
 )
+SAVE_BRIDGE_NAME='SMC-Save-Bridge-offline.html'
+SAVE_BRIDGE_TITLE='SMC 存档中转站'
+
+
+def save_bridge_page():
+    """Locate the bundled offline SMC 存档中转站 page (plain HTML, runs in the user browser)."""
+    here=Path(__file__).resolve().parent
+    for candidate in (core.package_root()/'docs'/SAVE_BRIDGE_NAME,
+                      core.resource_root()/'docs'/SAVE_BRIDGE_NAME,
+                      here.parent/'docs'/SAVE_BRIDGE_NAME):
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
 
 MANUAL_RENEWAL=(
     '以后在签名到期前手动续签，免费 Apple 账户的签名通常为 7 天。\n'
@@ -460,7 +476,7 @@ class Guide:
                 if self.stage=='resources':self.session.game_closed_confirmed=False
                 text=str(exc) if isinstance(exc,core.SetupError) else None
                 self.events.put(('error',(type(exc).__name__,text,self.stage)))
-        threading.Thread(target=work,daemon=True).start()
+        core.start_worker(work)
 
     def drain(self):
         while True:
@@ -484,6 +500,9 @@ class Guide:
                     try:callback(result)
                     except Exception as exc:self.error(type(exc).__name__,str(exc) if isinstance(exc,core.SetupError) else None,self.stage)
                 else:self.error(*value)
+        # workers run with GC off; reclaim cycles here on the Tk/main thread instead
+        self._gc_ticks=getattr(self,'_gc_ticks',0)+1
+        if self._gc_ticks%300==0:core.main_thread_collect()
         self.root.after(100,self.drain)
 
     def append(self,text):
@@ -563,7 +582,7 @@ class Guide:
                            anchor='w',fill='#6fd7ea',font=(Y,9))
         # right side: chips + credits + links
         rx=W-18
-        for text,color in (('v0.4.3','#7e95ab'),('iLoader '+core.LOADER_VERSION,CYAN),('修订版 r10',ORANGE_HOT)):
+        for text,color in (('v0.4.3','#7e95ab'),('iLoader '+core.LOADER_VERSION,CYAN),('修订版 r11',ORANGE_HOT)):
             tid=canvas.create_text(rx-10,19,text=text,anchor='e',fill=color,font=(L,9,'bold'))
             bb=canvas.bbox(tid);left=bb[0]-10
             poly=canvas.create_polygon(self._chamfer(left,10,rx,29,4),fill='#16283a',outline=color,width=1)
@@ -611,10 +630,13 @@ class Guide:
         canvas.create_text(157,sy+13,text='只查账号文件',fill='#e9f2fb',font=(Y,9,'bold'),tags=('act_check',))
         backup=canvas.create_polygon(self._chamfer(218,sy+3,368,sy+23,5),fill='#2a1d10',outline=GOLD,width=1,tags=('act_backup',))
         canvas.create_text(293,sy+13,text='备份 / 切换账号',fill='#ffe2b8',font=(Y,9,'bold'),tags=('act_backup',))
-        canvas.create_text(380,sy+13,text='只读查账号；导出备份或导入换号（切换前自动备份当前账号）',
+        bridge=canvas.create_polygon(self._chamfer(376,sy+3,496,sy+23,5),fill='#122a26',outline=GREEN,width=1,tags=('act_bridge',))
+        canvas.create_text(436,sy+13,text='存档中转站',fill='#d8fff0',font=(Y,9,'bold'),tags=('act_bridge',))
+        canvas.create_text(508,sy+13,text='导出/导入换号会自动备份；PC / 安卓备份先用中转站转成 smc_login.json',
                            anchor='w',fill=MUTED,font=(Y,9))
         panels['act_check']=(check,{'outline':CYAN,'width':1},{'outline':'#ffffff','width':2})
         panels['act_backup']=(backup,{'outline':GOLD,'width':1},{'outline':'#ffffff','width':2})
+        panels['act_bridge']=(bridge,{'outline':GREEN,'width':1},{'outline':'#ffffff','width':2})
         # ---------- guide cards ----------
         cy=ty+th+8;ch=max(96,sy-6-cy);cw=(W-2*gap)/3
         tips=(
@@ -713,7 +735,7 @@ class Guide:
             try:result=asyncio.run(self._probe_device_async())
             except Exception:result={'state':'none'}
             self._device_queue.put(result)
-        threading.Thread(target=work,daemon=True).start()
+        core.start_worker(work)
         try:self._device_collect_after=self.root.after(120,self._collect_device_probe)
         except tk.TclError:self._device_probe_running=False
 
@@ -1421,6 +1443,7 @@ class Guide:
             'act_account':lambda:self.show_book('account'),
             'act_check':lambda:self.show_book('check'),
             'act_backup':self.show_account_backup,
+            'act_bridge':self.open_save_bridge,
             'link_manual':self.user_manual,
             'link_book':lambda:self.show_book('sign'),
             'link_bg':self.transition_settings,
@@ -1920,6 +1943,19 @@ class Guide:
         if path.exists():os.startfile(path)
         else:messagebox.showinfo('还没有账号备份','首次安装前可能还没有游戏账号。生成的备份只会留在本机，不放进分享包。')
 
+    def open_save_bridge(self,parent=None):
+        path=save_bridge_page()
+        if path is None:
+            messagebox.showinfo('还没有存档中转站',
+                '请确认「docs\\SMC-Save-Bridge-offline.html」和本程序在同一个文件夹里。\n'
+                '它是卟啉君工具箱的离线转换页，用来把 PC / 安卓 / iOS 的账号备份互转。',parent=parent or self.root)
+            return False
+        try:
+            os.startfile(path)
+        except OSError:
+            webbrowser.open(path.as_uri())
+        return True
+
     def support_report(self):
         value={'版本':core.VERSION,'iLoader':core.LOADER_VERSION,'原创':core.ORIGINAL_AUTHOR,'修改':core.MODIFIERS,
                '当前步骤':self.stage,'错误代号':self.last_error['kind'] if self.last_error else '无',
@@ -2010,6 +2046,10 @@ class AccountSwitchDialog:
         self.folder_btn=ttk.Button(bottom,text='打开电脑账号备份文件夹',command=self.open_folder,
                                    style='AcctSoft.TButton')
         self.folder_btn.pack(side='left')
+        self.bridge_btn=ttk.Button(bottom,text='存档中转站（跨平台转换）',
+                                   command=lambda:self.guide.open_save_bridge(parent=self.window),
+                                   style='AcctSoft.TButton')
+        self.bridge_btn.pack(side='left',padx=(8,0))
         self.close_btn=ttk.Button(bottom,text='关闭',command=self.close,style='Acct.TButton')
         self.close_btn.pack(side='right')
         tk.Label(bottom,text='关闭窗口不会删除任何备份；只有点「确认切换」才会改动手机上的账号。',
@@ -2021,7 +2061,7 @@ class AccountSwitchDialog:
             label.configure(wraplength=max(minimum,w-pad))
             label.bind('<Configure>',lambda e,l=label,p=pad,m=minimum:l.configure(wraplength=max(m,e.width-p)))
 
-        intro=tk.Label(body,text='先用「导出当前账号」把现在的账号保存成备份；需要换号时，用「导入备份」写入另一个账号备份即可。导入前会自动把手机上的当前账号备份到电脑，可一键导回。',
+        intro=tk.Label(body,text='先用「导出当前账号」把现在的账号保存成备份（就是 smc_login.json，纯 JSON，不做转换）；需要换号时，用「导入备份」直接写入另一个 smc_login.json 即可。导入前会自动把手机上的当前账号备份到电脑，可一键导回。PC / 安卓的备份先点下方「存档中转站」转成 iOS 的 smc_login.json。',
                        bg=self.BG,fg=self.INK,justify='left',anchor='w',
                        font=('Microsoft YaHei UI',10),wraplength=820)
         intro.pack(fill='x',pady=(0,6));wrap(intro,40,280)
@@ -2140,6 +2180,7 @@ class AccountSwitchDialog:
                          and Path(prev.get('path','')).is_file())
             self.undo_btn.configure(state='normal' if undo_ok else 'disabled')
             self.folder_btn.configure(state='disabled' if busy else 'normal')
+            self.bridge_btn.configure(state='disabled' if busy else 'normal')
             self.close_btn.configure(state='disabled' if busy else 'normal')
         except tk.TclError:
             pass
@@ -2151,6 +2192,14 @@ class AccountSwitchDialog:
             self.message_var.set(text)
         except tk.TclError:
             pass
+
+    def _ensure_poll(self):
+        if getattr(self,'_poll_armed',False):return
+        self._poll_armed=True
+        try:self.window.after(100,self._poll)
+        except (tk.TclError,RuntimeError):
+            self._poll_armed=False
+            self.pending=False;self.busy_action=''
 
     def _start(self,action,title,worker):
         if self.pending:return
@@ -2167,10 +2216,8 @@ class AccountSwitchDialog:
             except Exception:result=('error',action,self._generic_error(action))
             else:result=('ok',action,payload)
             self.events.put(result)
-        threading.Thread(target=run,daemon=True).start()
-        try:self.window.after(100,self._poll)
-        except tk.TclError:
-            self.pending=False;self.busy_action=''
+        core.start_worker(run)
+        self._ensure_poll()
 
     @staticmethod
     def _generic_error(action):
@@ -2363,30 +2410,31 @@ class AccountSwitchDialog:
         self._run_import(serial,bundle,content,'撤销切换',undo=True)
 
     def _poll(self):
+        self._poll_armed=False
         try:
             if not self.window.winfo_exists():return
         except tk.TclError:
             return
         try:status,action,payload=self.events.get_nowait()
         except queue.Empty:
-            try:self.window.after(100,self._poll)
-            except tk.TclError:pass
-            return
-        self.pending=False
-        self.busy_action=''
-        if status=='error':
-            if action=='scan':self.device_var.set('未检测到可用的设备或游戏。')
-            self._set_message(payload,'error')
-            self._refresh_controls()
-            return
-        try:
-            if action=='scan':self._scan_done(payload)
-            elif action=='export':self._export_done(payload)
-            elif action=='import':self._import_done(payload,undo=False)
-            elif action=='undo':self._import_done(payload,undo=True)
-        except Exception:
-            self._set_message('处理结果时出现问题，请关闭本窗口后重试。','error')
-        self._refresh_controls()
+            status=action=payload=None
+        if action is not None:
+            self.pending=False
+            self.busy_action=''
+            if status=='error':
+                if action=='scan':self.device_var.set('未检测到可用的设备或游戏。')
+                self._set_message(payload,'error')
+                self._refresh_controls()
+            else:
+                try:
+                    if action=='scan':self._scan_done(payload)
+                    elif action=='export':self._export_done(payload)
+                    elif action=='import':self._import_done(payload,undo=False)
+                    elif action=='undo':self._import_done(payload,undo=True)
+                except Exception:
+                    self._set_message('处理结果时出现问题，请关闭本窗口后重试。','error')
+                self._refresh_controls()
+        self._ensure_poll()
 
     def open_folder(self):
         path=self.guide.private/'private-backups'
