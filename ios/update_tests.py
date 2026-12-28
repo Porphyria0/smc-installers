@@ -1,5 +1,6 @@
 """Offline tests of the release guide and the two 0.4.3 package layouts."""
 import asyncio
+import base64
 from contextlib import asynccontextmanager
 import hashlib
 import json
@@ -329,6 +330,133 @@ class UpdateTests(unittest.TestCase):
         finally:
             shutil.rmtree(g.private, ignore_errors=True)
 
+    def test_account_backup_wrapper_roundtrip_and_validation(self):
+        content = b'{"username":"player-a","token":"t0ken","udid":"0000"}'
+        raw = device.build_account_backup(content, note='  小号 A  ', created_at='2026-12-28 12:00:00',
+                                          game_version='1.0.18257', game_build='2062603')
+        parsed = device.parse_account_backup(raw)
+        self.assertEqual(parsed['content'], content)
+        self.assertEqual(parsed['sha256'], device.account_digest(content))
+        self.assertEqual((parsed['size'], parsed['note'], parsed['game_version'], parsed['game_build']),
+                         (len(content), '小号 A', '1.0.18257', '2062603'))
+        self.assertEqual(parsed['created_at'], '2026-12-28 12:00:00')
+        self.assertEqual(device.parse_account_backup(b'\xef\xbb\xbf' + raw)['content'], content)
+        record = json.loads(raw.decode('utf-8'))
+        self.assertEqual(base64.b64decode(record['content_base64']), content)
+        # tampering / malformed inputs must be rejected
+        bad = []
+        other = json.loads(raw.decode('utf-8')); other['content_base64'] = base64.b64encode(b'other content').decode()
+        bad.append(json.dumps(other).encode())
+        other = json.loads(raw.decode('utf-8')); other['sha256'] = '0' * 64
+        bad.append(json.dumps(other).encode())
+        other = json.loads(raw.decode('utf-8')); other['size'] = len(content) + 1
+        bad.append(json.dumps(other).encode())
+        other = json.loads(raw.decode('utf-8')); other['content_base64'] = '***not-base64***'
+        bad.append(json.dumps(other).encode())
+        other = json.loads(raw.decode('utf-8')); other.pop('content_base64')
+        bad.append(json.dumps(other).encode())
+        other = json.loads(raw.decode('utf-8')); other['format'] = 'something-else'
+        bad.append(json.dumps(other).encode())
+        other = json.loads(raw.decode('utf-8')); other['format_version'] = 99
+        bad.append(json.dumps(other).encode())
+        bad += [b'', b'not-json', b'{}', b'[]' * 4, b'x' * (device.ACCOUNT_BACKUP_FILE_LIMIT + 1)]
+        for sample in bad:
+            with self.subTest(sample=sample[:24]), self.assertRaises(core.SetupError):
+                device.parse_account_backup(sample)
+        with self.assertRaises(core.SetupError):
+            device.build_account_backup(b'')
+        note = device.parse_account_backup(device.build_account_backup(content, note='x' * 200))['note']
+        self.assertEqual(len(note), 60)
+
+    def test_account_export_requires_unambiguous_login_file(self):
+        from tests import FakeAfc
+        content = b'{"username":"player-a","token":"t0ken","udid":"0000"}'
+        with tempfile.TemporaryDirectory() as folder:
+            app = FakeAfc(); app.files['/Documents/smc_login.json'] = content
+            context = core.Context(Path(folder), manifest={})
+            row = asyncio.run(device.export_account_from_app(context, app))
+            self.assertEqual((row['content'], row['size'], row['sha256']),
+                             (content, len(content), device.account_digest(content)))
+            self.assertEqual(app.files['/Documents/smc_login.json'], content)
+            app.files.pop('/Documents/smc_login.json')
+            with self.assertRaisesRegex(core.SetupError, '还没有账号登录文件'):
+                asyncio.run(device.export_account_from_app(context, app))
+            app.files['/Documents/smc_login.json'] = b''
+            with self.assertRaises(core.SetupError):
+                asyncio.run(device.export_account_from_app(context, app))
+
+    def test_account_switch_backs_up_verifies_and_updates_baseline(self):
+        from tests import FakeAfc
+        old = b'{"username":"old-account","token":"old-token","udid":"0000"}'
+        new = b'{"username":"new-account","token":"new-token","udid":"0000"}'
+        bundle = core.GAME_PREFIX + '.TEAM'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder); private = root / 'private'
+            context = core.Context(root / 'payload', manifest={})
+            context.backup_directory = private
+            context.journal = private / 'sessions' / 'device.json'
+            app = FakeAfc(); app.files['/Documents/smc_login.json'] = old
+            row = asyncio.run(device.apply_account_switch(context, 'A', bundle, app, new, note='小号 B'))
+            self.assertEqual(app.files['/Documents/smc_login.json'], new)
+            self.assertTrue(row['previous']['present'])
+            self.assertTrue(Path(row['previous']['path']).is_relative_to(private))
+            self.assertEqual(Path(row['previous']['path']).read_bytes(), old)
+            self.assertEqual(row['previous']['sha256'], device.account_digest(old))
+            self.assertEqual(row['sha256'], device.account_digest(new))
+            self.assertTrue(Path(row['backup_path']).is_relative_to(private))
+            self.assertEqual(Path(row['backup_path']).read_bytes(), new)
+            self.assertFalse([name for name in app.files if '.import-' in name or '.crows-old-' in name])
+            self.assertFalse([name for name in app.dirs if '.import-' in name or '.crows-old-' in name])
+            journal = json.loads(context.journal.read_text(encoding='utf-8'))
+            key = hashlib.sha256(('A|' + bundle).encode()).hexdigest()
+            self.assertEqual(journal['account_baselines'][key]['sha256'], device.account_digest(new))
+            self.assertEqual(journal['account_baselines'][key]['present'], True)
+            self.assertEqual(journal['account_switch']['previous']['path'], row['previous']['path'])
+            # existing backup safety check now accepts the intentionally switched account
+            latest = asyncio.run(device.backup_account(context, 'A', bundle, app, 'preinstall_account_backup'))
+            self.assertEqual(latest['sha256'], device.account_digest(new))
+            # importing the old backup again switches back reversibly
+            back = asyncio.run(device.apply_account_switch(context, 'A', bundle, app, old, note='撤销'))
+            self.assertEqual(app.files['/Documents/smc_login.json'], old)
+            self.assertEqual(Path(back['previous']['path']).read_bytes(), new)
+            self.assertEqual(json.loads(context.journal.read_text(encoding='utf-8'))
+                             ['account_baselines'][key]['sha256'], device.account_digest(old))
+
+    def test_account_switch_handles_no_previous_file(self):
+        from tests import FakeAfc
+        new = b'{"username":"first","token":"t","udid":"u"}'
+        with tempfile.TemporaryDirectory() as folder:
+            context = core.Context(Path(folder), manifest={})
+            app = FakeAfc(); app.files.pop('/Documents/smc_login.json')
+            row = asyncio.run(device.apply_account_switch(context, 'A', core.GAME_PREFIX, app, new))
+            self.assertEqual(app.files['/Documents/smc_login.json'], new)
+            self.assertEqual(row['previous'], {'present': False, 'path': '', 'sha256': ''})
+
+    def test_account_switch_restores_old_file_when_replace_fails(self):
+        from tests import FakeAfc
+        old = b'{"username":"old","token":"t","udid":"u"}'
+        new = b'{"username":"new","token":"t","udid":"u"}'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder); private = root / 'private'
+            context = core.Context(root, manifest={}); context.backup_directory = private
+            context.journal = private / 'device.json'
+            app = FakeAfc(); app.files['/Documents/smc_login.json'] = old
+            original = app.rename
+            async def failing(source, target):
+                if target == '/Documents/smc_login.json' and '.import-' in source:
+                    raise OSError('synthetic replace failure')
+                return await original(source, target)
+            app.rename = failing
+            with self.assertRaisesRegex(core.SetupError, '原账号已保留'):
+                asyncio.run(device.apply_account_switch(context, 'A', core.GAME_PREFIX, app, new))
+            self.assertEqual(app.files['/Documents/smc_login.json'], old)
+            self.assertFalse([name for name in app.files if '.import-' in name or '.crows-old-' in name])
+            self.assertFalse(context.journal.exists())
+            # the safety backup of the old account is still present
+            backups = list(private.glob('*-before-switch-*/smc_login.json'))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), old)
+
 
 def check_layout():
     """Inspect Tk's own widget rectangles and callbacks. No USB operations, installs or browser."""
@@ -396,6 +524,151 @@ def check_layout():
                 'pages':len(onboarding.NAV),'device_operations':0,'tk_scaling':round(float(root.tk.call('tk','scaling')),2)}
     finally:
         root.destroy()
+
+
+def check_account():
+    """Exercise the account backup/switch dialog with simulated device/files. No USB or network."""
+    root=tk.Tk(); errors=[]; temp=Path(tempfile.mkdtemp(prefix='crow-account-'))
+    app=None; dialog=None; created=[]
+    try:
+        root.geometry('1000x680+40+40')
+        app=guided.Guide(root,auto_probe=False,show_first_run=False)
+        app.private=temp
+        root.report_callback_exception=lambda typ,err,tb:errors.append(typ.__name__+': '+str(err))
+        old_content=b'{"username":"old-account","token":"old-token","udid":"0000"}'
+        new_content=b'{"username":"new-account","token":"new-token","udid":"0000"}'
+        game=core.GAME_PREFIX+'.TEAM'
+        rows=[sample(CFBundleIdentifier=game,CFBundleDisplayName='乌鸦服'),
+              sample(CFBundleIdentifier=core.GAME_PREFIX+'.OLD',CFBundleShortVersionString='1.0.18000',CFBundleVersion='1')]
+        if 'act_backup' not in app.home_actions:
+            errors.append('home:no-account-backup-action')
+
+        def pump(ms):
+            end=time.time()+ms/1000.0
+            while time.time()<end:
+                root.update();time.sleep(0.004)
+
+        def wait_idle(timeout=4.0):
+            end=time.time()+timeout
+            while time.time()<end and dialog.pending:
+                root.update();time.sleep(0.005)
+            pump(40)
+            return not dialog.pending
+
+        app.show_account_backup();dialog=app._account_dialog
+        if dialog is None or not dialog.window.winfo_exists():errors.append('dialog:not-open')
+        if not app._account_dialog_open:errors.append('dialog:flag-not-set')
+        dialog.window.attributes('-alpha',0.0)
+        pump(120)
+        if not dialog.export_btn.instate(['disabled']) or not dialog.import_btn.instate(['disabled']):
+            errors.append('initial-buttons-not-disabled')
+        # layout: key controls must be mapped and not clipped
+        for name,widget in (('scan',dialog.scan_btn),('choice',dialog.choice),('export',dialog.export_btn),
+                            ('import',dialog.import_btn),('undo',dialog.undo_btn),('close',dialog.close_btn)):
+            if not widget.winfo_ismapped() or widget.winfo_height()+2<widget.winfo_reqheight():
+                errors.append('layout-height:'+name)
+            if not isinstance(widget,ttk.Combobox) and widget.winfo_width()+2<widget.winfo_reqwidth():
+                errors.append('layout-width:'+name)
+        if dialog.message.winfo_height()<24:errors.append('layout-message')
+        if dialog.window.winfo_height()+2<dialog.window.winfo_reqheight():
+            errors.append(f"layout-window:{dialog.window.winfo_reqheight()}>{dialog.window.winfo_height()}")
+
+        async def fake_scan():
+            return 'A'*40, [dict(r) for r in rows]
+        with patch.object(onboarding,'scan_games',new=fake_scan):
+            dialog.scan()
+            if not dialog.pending:errors.append('scan:not-started')
+            if not wait_idle():errors.append('scan:timeout')
+        if dialog.serial!='A'*40 or len(dialog.rows)!=2:errors.append('scan:rows')
+        if dialog.choice.current()!=-1:errors.append('scan:auto-selected-multiple')
+        if '正在检测' in dialog.message_var.get():errors.append('scan:stale-detecting-message')
+        if not dialog.export_btn.instate(['disabled']):errors.append('multiple:buttons-enabled')
+        dialog.choice.current(1);dialog._selection()
+        if not dialog.export_btn.instate(['disabled']):errors.append('incompatible:buttons-enabled')
+        if '不符' not in dialog.device_var.get():errors.append('incompatible:no-warning')
+        dialog.choice.current(0);dialog._selection()
+        if dialog.export_btn.instate(['disabled']) or dialog.import_btn.instate(['disabled']):
+            errors.append('compatible:buttons-disabled')
+        if '匹配' not in dialog.device_var.get() and '声明' not in dialog.device_var.get():
+            errors.append('compatible:hint:'+dialog.device_var.get()[:30])
+
+        export_info={}
+        async def fake_export(context,serial,bundle,note=''):
+            export_info.update(serial=serial,bundle=bundle)
+            backup=device.build_account_backup(old_content,note='',created_at='2026-12-28 12:00:00',
+                                               game_version='1.0.18257',game_build='2062603')
+            return {'content':old_content,'size':len(old_content),'sha256':device.account_digest(old_content),'backup':backup,
+                    'serial':serial,'bundle':bundle}
+        save_path=temp/'我的账号备份.crows-account'
+        with patch.object(device,'export_account_backup',new=fake_export), \
+             patch.object(guided.filedialog,'asksaveasfilename',return_value=str(save_path)):
+            dialog.export()
+            if not wait_idle():errors.append('export:timeout')
+        if export_info.get('bundle')!=game:errors.append('export:wrong-bundle')
+        if not save_path.is_file():errors.append('export:file-missing')
+        else:
+            parsed=device.parse_account_backup(save_path.read_bytes())
+            if parsed['content']!=old_content:errors.append('export:content-changed')
+            if parsed['game_version']!='1.0.18257':errors.append('export:version-meta')
+        if '已导出当前账号备份' not in dialog.message_var.get():errors.append('export:no-success-message')
+
+        imported=temp/'另一个账号.crows-account'
+        imported.write_bytes(device.build_account_backup(new_content,note='小号 B',created_at='2026-12-28 12:05:00',
+                                                         game_version='1.0.18257',game_build='2062603'))
+        import_calls=[]
+        async def fake_import(context,serial,bundle,content,note=''):
+            import_calls.append((serial,bundle,content,note))
+            prev_dir=temp/'private-backups'/'prev';prev_dir.mkdir(parents=True,exist_ok=True)
+            prev=prev_dir/'smc_login.json';prev.write_bytes(old_content)
+            return {'serial':serial,'bundle':bundle,'previous':{'present':True,'path':str(prev),'sha256':device.account_digest(old_content)},
+                    'backup_path':str(prev),'sha256':device.account_digest(content),'note':note,'changed_at':'2026-12-28 12:06:00'}
+        with patch.object(device,'import_account_backup',new=fake_import), \
+             patch.object(guided.filedialog,'askopenfilename',return_value=str(imported)), \
+             patch.object(guided.messagebox,'askyesno',return_value=True) as confirm:
+            dialog.import_backup()
+            if not wait_idle():errors.append('import:timeout')
+            if not confirm.called:errors.append('import:no-confirmation')
+            if not confirm.call_args.args[1].count('划掉游戏'):errors.append('import:no-game-closed-warning')
+        if len(import_calls)!=1 or import_calls[0][2]!=new_content or import_calls[0][3]!='小号 B':
+            errors.append('import:wrong-call')
+        if '账号已切换' not in dialog.message_var.get():errors.append('import:no-success-message')
+        if dialog.undo_btn.instate(['disabled']):errors.append('undo:not-enabled')
+        if not dialog.last_previous or not dialog.last_previous.get('present'):errors.append('undo:no-previous')
+        # undo sends the previous account back
+        with patch.object(device,'import_account_backup',new=fake_import), \
+             patch.object(guided.messagebox,'askyesno',return_value=True):
+            dialog.undo()
+            if not wait_idle():errors.append('undo:timeout')
+        if len(import_calls)!=2 or import_calls[1][2]!=old_content or import_calls[1][3]!='撤销切换':
+            errors.append('undo:wrong-call')
+        if '已导回切换前的账号' not in dialog.message_var.get():errors.append('undo:no-success-message')
+        # a corrupted wrapper is rejected before any device write
+        bad=temp/'损坏的备份.crows-account'
+        record=json.loads(imported.read_text(encoding='utf-8'));record['sha256']='0'*64
+        bad.write_text(json.dumps(record,ensure_ascii=False),encoding='utf-8')
+        shown=[]
+        with patch.object(device,'import_account_backup',new=fake_import), \
+             patch.object(guided.filedialog,'askopenfilename',return_value=str(bad)), \
+             patch.object(guided.messagebox,'showerror',side_effect=lambda *a,**k:shown.append(a)) as _, \
+             patch.object(guided.messagebox,'askyesno',return_value=True):
+            before=len(import_calls)
+            dialog.import_backup();pump(80)
+            if len(import_calls)!=before:errors.append('bad-backup:reached-device')
+            if not shown or 'SHA-256' not in str(shown[0]):errors.append('bad-backup:no-error')
+        dialog.close();pump(80)
+        if dialog.window.winfo_exists():errors.append('close:still-open')
+        if app._account_dialog_open or app._account_dialog is not None:errors.append('close:flag-not-cleared')
+        return {'passed':not errors,'account_errors':errors[:24],'rows_tested':len(rows),
+                'exported':save_path.is_file(),'imported':len(import_calls)>=2,
+                'undo_supported':True,'device_operations':0,'network_operations':0}
+    finally:
+        try:
+            if dialog is not None and dialog.window.winfo_exists():dialog.close()
+        except Exception:
+            pass
+        try:root.destroy()
+        except Exception:pass
+        shutil.rmtree(temp,ignore_errors=True)
 
 
 def check_transition():

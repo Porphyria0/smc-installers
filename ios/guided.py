@@ -43,9 +43,8 @@ MANUAL_RENEWAL=(
 )
 
 ILOADER_LOGIN_TIP=(
-    '如果 Apple ID 登录报错（例如 503、验证失败、验证码收不到或一直登录不上），请先记下具体报错和错误码：'
-    '可能是账户、网络或 Apple 服务问题，也可能是当前 iLoader 版本需要更新。'
-    '请先按「安装诊断」核对具体原因，再到 github.com/nab138/iloader/releases 查看是否有新版说明。'
+    '如果 Apple ID 登录报错（例如 503、验证失败、验证码收不到或一直登录不上），'
+    '很可能是 iLoader 需要更新了：请到 github.com/nab138/iloader/releases 查看新版说明。'
     '也可以单独下载官方新版 iloader 使用（不要直接覆盖本包 tools 里的文件，否则摘要校验不通过）。'
 )
 
@@ -279,6 +278,8 @@ class Guide:
         self._trans_after=None
         self._trans_info=None
         self._bg_dialog=None
+        self._account_dialog=None
+        self._account_dialog_open=False
         self._auto_probe_enabled=bool(auto_probe)
         self.device_state={'state':'probing'}
         self.device_window=None
@@ -413,6 +414,13 @@ class Guide:
         per_row=2 if self.stage=='sign' else 3
         ttk.Button(self.secondary,text=text,command=command,style='Soft.TButton').grid(
             row=n//per_row,column=n%per_row,padx=3,pady=3,sticky='ew')
+
+    def show_account_backup(self):
+        if getattr(self,'_transition_active',False) or getattr(self,'busy',False):return
+        dialog=getattr(self,'_account_dialog',None)
+        if dialog is not None and dialog.window.winfo_exists():
+            dialog.window.lift();dialog.window.focus_force();return
+        self._account_dialog=AccountSwitchDialog(self)
 
     def show_book(self,key):
         if getattr(self,'_transition_active',False):return
@@ -555,7 +563,7 @@ class Guide:
                            anchor='w',fill='#6fd7ea',font=(Y,9))
         # right side: chips + credits + links
         rx=W-18
-        for text,color in (('v0.4.3','#7e95ab'),('iLoader '+core.LOADER_VERSION,CYAN),('修订版 r8',ORANGE_HOT)):
+        for text,color in (('v0.4.3','#7e95ab'),('iLoader '+core.LOADER_VERSION,CYAN),('修订版 r9',ORANGE_HOT)):
             tid=canvas.create_text(rx-10,19,text=text,anchor='e',fill=color,font=(L,9,'bold'))
             bb=canvas.bbox(tid);left=bb[0]-10
             poly=canvas.create_polygon(self._chamfer(left,10,rx,29,4),fill='#16283a',outline=color,width=1)
@@ -595,15 +603,18 @@ class Guide:
             canvas.create_text(x0+14,ty+29,text=desc,anchor='nw',fill=MUTED,font=(Y,9),tags=(tag,))
             canvas.create_text(x1-10,ty+9,text=code,anchor='ne',fill=accent,font=(L,8,'bold'),tags=(tag,))
             panels[tag]=(panel,{'outline':HOME_LINE,'width':1},{'outline':accent,'width':2})
-        # ---------- bottom account-check strip ----------
+        # ---------- bottom account strip: read-only check + backup / switch ----------
         sy=H-28
         canvas.create_polygon(self._chamfer(0,sy,W,sy+26,8),fill='#0f1925',outline='#22405a',width=1)
-        canvas.create_text(14,sy+13,text='ACCOUNT CHECK  //',anchor='w',fill=CYAN,font=(L,8,'bold'))
-        check=canvas.create_polygon(self._chamfer(138,sy+3,246,sy+23,5),fill='#12283a',outline=CYAN,width=1,tags=('act_check',))
-        canvas.create_text(192,sy+13,text='只查账号文件',fill='#e9f2fb',font=(Y,9,'bold'),tags=('act_check',))
-        canvas.create_text(258,sy+13,text='连接一台设备，核对版本、共享状态与登录文件是否存在（只读，不安装）',
+        canvas.create_text(14,sy+13,text='ACCOUNT  //',anchor='w',fill=CYAN,font=(L,8,'bold'))
+        check=canvas.create_polygon(self._chamfer(104,sy+3,210,sy+23,5),fill='#12283a',outline=CYAN,width=1,tags=('act_check',))
+        canvas.create_text(157,sy+13,text='只查账号文件',fill='#e9f2fb',font=(Y,9,'bold'),tags=('act_check',))
+        backup=canvas.create_polygon(self._chamfer(218,sy+3,368,sy+23,5),fill='#2a1d10',outline=GOLD,width=1,tags=('act_backup',))
+        canvas.create_text(293,sy+13,text='备份 / 切换账号',fill='#ffe2b8',font=(Y,9,'bold'),tags=('act_backup',))
+        canvas.create_text(380,sy+13,text='只读查账号；导出备份或导入换号（切换前自动备份当前账号）',
                            anchor='w',fill=MUTED,font=(Y,9))
         panels['act_check']=(check,{'outline':CYAN,'width':1},{'outline':'#ffffff','width':2})
+        panels['act_backup']=(backup,{'outline':GOLD,'width':1},{'outline':'#ffffff','width':2})
         # ---------- guide cards ----------
         cy=ty+th+8;ch=max(96,sy-6-cy);cw=(W-2*gap)/3
         tips=(
@@ -670,6 +681,7 @@ class Guide:
             stage=getattr(self,'stage',None)
             active=(stage in ('intro','connect') and not getattr(self,'busy',True)
                     and not getattr(self,'_transition_active',False)
+                    and not getattr(self,'_account_dialog_open',False)
                     and self.root.state()=='normal' and self.root.winfo_viewable())
         except tk.TclError:return
         if active and not self._device_probe_running:self._start_device_probe()
@@ -1408,6 +1420,7 @@ class Guide:
             'act_access':lambda:self.show_book('access'),
             'act_account':lambda:self.show_book('account'),
             'act_check':lambda:self.show_book('check'),
+            'act_backup':self.show_account_backup,
             'link_manual':self.user_manual,
             'link_book':lambda:self.show_book('sign'),
             'link_bg':self.transition_settings,
@@ -1654,7 +1667,7 @@ class Guide:
                         +('③ 保持原来的完整应用标识（包括后缀），不要先卸载。原标识为\n'+self.session.game+'\n' if existing else
                           '③ 保持默认应用标识，不要开启多开。\n')+
                         '等 iLoader 明确显示安装成功，再回到本窗口点下方按钮，检查设备上的游戏。\n'
-                        '提示：如果 Apple ID 登录报错，请先记下具体报错和错误码，再按「安装诊断」核对账户、网络或 iLoader 版本；启动后会显示黄色提醒。',
+                        '提示：如果 Apple ID 登录报错，可能是 iLoader 需要更新了，启动后会显示黄色提醒。',
                         'iLoader 已显示安装成功，检查并继续',self.verify_game)
             self.small('重新复制游戏路径',lambda:self.clipboard(ipa))
             self.small('重新打开 iLoader',lambda:self.open_loader(ipa))
@@ -1938,6 +1951,463 @@ class Guide:
         else:
             self._auto_probe_enabled=False
             self.root.destroy()
+
+
+class AccountSwitchDialog:
+    """User-friendly account backup export/import (account switching) for one selected game."""
+    BG='#edf3f7'
+    CARD='#ffffff'
+    BORDER='#d5e2eb'
+    INK='#16324a'
+    BODY='#3f5d76'
+    NAVY='#102a43'
+    DANGER='#a33a2c'
+
+    def __init__(self, guide, auto_scan=True):
+        self.guide=guide
+        self.manifest=guide._manifest_cached()
+        self.rows=[]
+        self.serial=''
+        self.pending=False
+        self.busy_action=''
+        self.last_previous=None
+        self.last_target=None
+        self.last_export_dir=''
+        self.events=queue.Queue()
+        win=self.window=tk.Toplevel(guide.root)
+        win.title('账号备份与切换 · 原创 '+core.ORIGINAL_AUTHOR+' · 修改 '+core.MODIFIERS)
+        win.transient(guide.root)
+        win.configure(bg=self.BG)
+        sw,sh=win.winfo_screenwidth(),win.winfo_screenheight()
+        w,h=min(920,sw-40),min(700,sh-110)
+        win.geometry(f'{w}x{h}+{max(0,(sw-w)//2)}+{max(0,(sh-h)//2-18)}')
+        win.minsize(min(780,w),min(610,h))
+        guide._account_dialog_open=True
+        style=ttk.Style(win)
+        style.configure('Acct.TButton',padding=(12,7),font=('Microsoft YaHei UI',10),
+                        background='#ffffff',foreground=self.INK,bordercolor=self.BORDER,
+                        lightcolor='#ffffff',darkcolor='#ffffff')
+        style.map('Acct.TButton',background=[('disabled','#eef2f5'),('active','#e7f1f3')],
+                  foreground=[('disabled','#8a9aa8')],bordercolor=[('active','#9cc9c5')])
+        style.configure('AcctPrimary.TButton',padding=(16,9),font=('Microsoft YaHei UI',11,'bold'),
+                        background='#ff7a1a',foreground='#160f07',bordercolor='#ff9a45',
+                        lightcolor='#ff7a1a',darkcolor='#ff7a1a')
+        style.map('AcctPrimary.TButton',background=[('disabled','#e2cdbc'),('active','#ff9a45')],
+                  foreground=[('disabled','#9b8c7f')])
+        style.configure('AcctSoft.TButton',padding=(11,6),font=('Microsoft YaHei UI',10),
+                        background='#e8f3f2',foreground='#0e494d',bordercolor='#b6d8d4',
+                        lightcolor='#e8f3f2',darkcolor='#e8f3f2')
+        style.map('AcctSoft.TButton',background=[('disabled','#eef2f5'),('active','#d5ecea')],
+                  foreground=[('disabled','#8a9aa8')])
+        header=tk.Frame(win,bg=self.NAVY,padx=18,pady=10)
+        header.pack(fill='x')
+        tk.Label(header,text='▍账号备份与切换',bg=self.NAVY,fg='white',
+                 font=('Microsoft YaHei UI',15,'bold')).pack(side='left')
+        tk.Label(header,text=core.CREDITS,bg=self.NAVY,fg='#ffd9a8',
+                 font=('Microsoft YaHei UI',9,'bold')).pack(side='right')
+        bottom=tk.Frame(win,bg=self.BG,padx=16,pady=10)
+        bottom.pack(side='bottom',fill='x')
+        self.folder_btn=ttk.Button(bottom,text='打开电脑账号备份文件夹',command=self.open_folder,
+                                   style='AcctSoft.TButton')
+        self.folder_btn.pack(side='left')
+        self.close_btn=ttk.Button(bottom,text='关闭',command=self.close,style='Acct.TButton')
+        self.close_btn.pack(side='right')
+        tk.Label(bottom,text='关闭窗口不会删除任何备份；只有点「确认切换」才会改动手机上的账号。',
+                 bg=self.BG,fg='#5b7388',font=('Microsoft YaHei UI',9)).pack(side='right',padx=(0,10))
+        body=tk.Frame(win,bg=self.BG,padx=16,pady=8)
+        body.pack(fill='both',expand=True)
+
+        def wrap(label,pad=40,minimum=260):
+            label.configure(wraplength=max(minimum,w-pad))
+            label.bind('<Configure>',lambda e,l=label,p=pad,m=minimum:l.configure(wraplength=max(m,e.width-p)))
+
+        intro=tk.Label(body,text='先用「导出当前账号」把现在的账号保存成备份；需要换号时，用「导入备份」写入另一个账号备份即可。导入前会自动把手机上的当前账号备份到电脑，可一键导回。',
+                       bg=self.BG,fg=self.INK,justify='left',anchor='w',
+                       font=('Microsoft YaHei UI',10),wraplength=820)
+        intro.pack(fill='x',pady=(0,6));wrap(intro,40,280)
+        warning=tk.Label(body,text='注意：备份文件包含游戏登录凭据（smc_login.json），请只保存在自己的电脑或 U 盘，不要发给别人，也不要上传网盘或群里。',
+                         bg='#fff4dc',fg='#7a4a00',justify='left',anchor='w',padx=10,pady=5,
+                         font=('Microsoft YaHei UI',10,'bold'),highlightthickness=1,
+                         highlightbackground='#e8cfa0',wraplength=790)
+        warning.pack(fill='x',pady=(0,8));wrap(warning,40,280)
+
+        dev=tk.Frame(body,bg=self.CARD,highlightthickness=1,highlightbackground=self.BORDER,padx=14,pady=8)
+        dev.pack(fill='x')
+        top=tk.Frame(dev,bg=self.CARD)
+        top.pack(fill='x')
+        tk.Label(top,text='第 1 步  连接手机并选择游戏',bg=self.CARD,fg=self.INK,
+                 font=('Microsoft YaHei UI',11,'bold')).pack(side='left')
+        self.scan_btn=ttk.Button(top,text='检测设备',command=self.scan,style='AcctSoft.TButton')
+        self.scan_btn.pack(side='right')
+        row=tk.Frame(dev,bg=self.CARD)
+        row.pack(fill='x',pady=(6,2))
+        self.choice=ttk.Combobox(row,state='disabled',values=(),font=('Microsoft YaHei UI',10))
+        self.choice.pack(side='left',fill='x',expand=True)
+        self.choice.bind('<<ComboboxSelected>>',self._selection)
+        self.device_var=tk.StringVar(value='尚未检测。请解锁手机、信任电脑并连接数据线，然后点「检测设备」。')
+        self.hint=tk.Label(dev,textvariable=self.device_var,bg=self.CARD,fg=self.BODY,
+                           justify='left',anchor='w',font=('Microsoft YaHei UI',9),wraplength=780)
+        self.hint.pack(fill='x',pady=(2,0));wrap(self.hint,22,260)
+
+        acts=tk.Frame(body,bg=self.BG)
+        acts.pack(fill='x',pady=(8,0))
+        acts.columnconfigure(0,weight=1,uniform='acct')
+        acts.columnconfigure(1,weight=1,uniform='acct')
+        def card(col,title,desc,button_text,command,extra=None):
+            frame=tk.Frame(acts,bg=self.CARD,highlightthickness=1,highlightbackground=self.BORDER,padx=14,pady=9)
+            frame.grid(row=0,column=col,sticky='nsew',padx=(0,6) if col==0 else (6,0))
+            tk.Label(frame,text=title,bg=self.CARD,fg=self.INK,anchor='w',
+                     font=('Microsoft YaHei UI',12,'bold')).pack(fill='x')
+            d=tk.Label(frame,text=desc,bg=self.CARD,fg=self.BODY,justify='left',anchor='nw',
+                       font=('Microsoft YaHei UI',9),wraplength=370)
+            d.pack(fill='x',pady=(3,8));wrap(d,28,220)
+            btn=ttk.Button(frame,text=button_text,command=command,style='AcctPrimary.TButton')
+            btn.pack(anchor='w')
+            if extra is not None:
+                extra(frame)
+            return btn
+        self.export_btn=card(0,'导出当前账号（备份）',
+                             '读取手机上当前游戏的 smc_login.json，保存为 .crows-account 备份文件。以后随时可以导入回来。',
+                             '导出当前账号备份…',self.export)
+        def undo_extra(frame):
+            self.undo_btn=ttk.Button(frame,text='导回切换前的账号',command=self.undo,style='Acct.TButton')
+            self.undo_btn.pack(anchor='w',pady=(7,0))
+        self.import_btn=card(1,'导入备份（切换账号）',
+                             '选择以前导出的备份文件写入手机，用来切换账号。导入前自动备份当前账号，并支持导回切换前的账号。',
+                             '选择备份并切换账号…',self.import_backup,extra=undo_extra)
+
+        res=tk.Frame(body,bg=self.CARD,highlightthickness=1,highlightbackground=self.BORDER,padx=14,pady=8)
+        res.pack(fill='both',expand=True,pady=(8,0))
+        self.message_var=tk.StringVar(value='准备就绪：先检测设备并选择游戏，然后选择左侧「导出当前账号备份…」或右侧「选择备份并切换账号…」。')
+        self.message=tk.Label(res,textvariable=self.message_var,bg=self.CARD,fg=self.BODY,justify='left',
+                              anchor='nw',font=('Microsoft YaHei UI',10),wraplength=820)
+        self.message.pack(fill='both',expand=True);wrap(self.message,34,260)
+
+        win.protocol('WM_DELETE_WINDOW',self.close)
+        win.bind('<Escape>',lambda _e:self.close())
+        self._refresh_controls()
+        win.update_idletasks()
+        win.grab_set()
+        win.focus_set()
+        if auto_scan:
+            win.after(220,self.scan)
+
+    def _allow(self):
+        guide=self.guide
+        return bool(guide is not None and not getattr(guide,'busy',False)
+                    and not getattr(guide,'_transition_active',False))
+
+    def _selected_row(self):
+        try:index=self.choice.current()
+        except tk.TclError:return None
+        if 0<=index<len(self.rows):return self.rows[index]
+        return None
+
+    def _row_ready(self,row):
+        return bool(row and onboarding.compatible(row,self.manifest)
+                    and row.get('UIFileSharingEnabled') is True)
+
+    def _selection(self,_event=None):
+        row=self._selected_row()
+        if row is None:
+            self.device_var.set('检测到多份游戏时，请在上方列表选择要操作的那一份。' if len(self.rows)>1
+                                else '尚未检测。请解锁手机、信任电脑并连接数据线，然后点「检测设备」。')
+            self.hint.configure(fg=self.BODY)
+        elif not onboarding.compatible(row,self.manifest):
+            self.device_var.set('已选：'+onboarding.choice_label(row)+
+                                f'\n版本或构建号与随包版本不符（需要 {self.manifest.get("app_version","?")} / {self.manifest.get("app_build","?")}），本窗口不会操作它。')
+            self.hint.configure(fg=self.DANGER)
+        elif row.get('UIFileSharingEnabled') is not True:
+            self.device_var.set('已选：'+onboarding.choice_label(row)+'\n这个游戏没有开启电脑文件共享，无法读写账号文件。请先按「开启文件访问」处理。')
+            self.hint.configure(fg=self.DANGER)
+        else:
+            self.device_var.set('已选：'+onboarding.choice_label(row)+'\n'+onboarding.sharing_hint(row))
+            self.hint.configure(fg='#0b6b55')
+        self._refresh_controls()
+
+    def _refresh_controls(self):
+        try:
+            busy=self.pending
+            self.scan_btn.configure(state='disabled' if busy else 'normal',
+                                    text='正在检测…' if busy and self.busy_action=='scan' else '检测设备')
+            self.choice.configure(state='readonly' if (not busy and self.rows) else 'disabled')
+            ready=not busy and self._row_ready(self._selected_row()) and self._allow()
+            state='normal' if ready else 'disabled'
+            self.export_btn.configure(state=state)
+            self.import_btn.configure(state=state)
+            prev=self.last_previous
+            undo_ok=bool(not busy and self._allow() and prev and prev.get('present')
+                         and Path(prev.get('path','')).is_file())
+            self.undo_btn.configure(state='normal' if undo_ok else 'disabled')
+            self.folder_btn.configure(state='disabled' if busy else 'normal')
+            self.close_btn.configure(state='disabled' if busy else 'normal')
+        except tk.TclError:
+            pass
+
+    def _set_message(self,text,kind='info'):
+        color={'ok':'#0b6b55','error':self.DANGER,'warn':'#8a5300','info':self.BODY}.get(kind,self.BODY)
+        try:
+            self.message.configure(fg=color)
+            self.message_var.set(text)
+        except tk.TclError:
+            pass
+
+    def _start(self,action,title,worker):
+        if self.pending:return
+        self.pending=True
+        self.busy_action=action
+        while True:
+            try:self.events.get_nowait()
+            except queue.Empty:break
+        self._set_message(title,'info')
+        self._refresh_controls()
+        def run():
+            try:payload=worker()
+            except core.SetupError as exc:result=('error',action,str(exc))
+            except Exception:result=('error',action,self._generic_error(action))
+            else:result=('ok',action,payload)
+            self.events.put(result)
+        threading.Thread(target=run,daemon=True).start()
+        try:self.window.after(100,self._poll)
+        except tk.TclError:
+            self.pending=False;self.busy_action=''
+
+    @staticmethod
+    def _generic_error(action):
+        if action=='scan':
+            return '检测失败。请确认只连接一台已解锁并信任电脑的 iPhone / iPad，并且已安装随包版本的乌鸦服。'
+        if action=='export':
+            return '导出失败。请确认保存位置可写、手机已解锁、连接稳定，并且游戏已安装过。'
+        return '导入失败。请确认手机已解锁、连接稳定、游戏已完全关闭；手机上的原账号没有被覆盖。'
+
+    def _context(self,serial):
+        directory=self.guide.session.directory
+        context=core.Context(directory,manifest=self.manifest)
+        key=hashlib.sha256((serial+'|'+str(Path(directory).resolve())).encode()).hexdigest()[:24]
+        context.journal=self.guide.private/'sessions'/(key+'.json')
+        context.backup_directory=self.guide.private/'private-backups'
+        return context
+
+    def scan(self):
+        if self.pending:return
+        if not self._allow():
+            self._set_message('请先等待主窗口当前步骤结束，或完成当前动画后再检测设备。','warn');return
+        self.rows=[];self.serial=''
+        try:
+            self.choice.configure(values=(),state='disabled');self.choice.set('')
+        except tk.TclError:pass
+        self.device_var.set('正在检测设备，请保持手机解锁并信任电脑…')
+        self.hint.configure(fg=self.BODY)
+        def work():
+            async def task():
+                return await asyncio.wait_for(onboarding.scan_games(),timeout=25)
+            return asyncio.run(task())
+        self._start('scan','正在检测设备，请保持手机解锁并信任电脑…',work)
+
+    def _scan_done(self,payload):
+        serial,rows=payload
+        self.serial=serial;self.rows=list(rows)
+        self.choice.configure(values=[onboarding.choice_label(r) for r in self.rows],state='readonly')
+        if len(self.rows)==1:
+            self.choice.current(0)
+        else:
+            self.choice.set('')
+        self._selection()
+        if len(self.rows)==1:
+            self._set_message('设备已连接，并检测到 1 份游戏。确认上方游戏无误后，点左侧「导出当前账号备份…」或右侧「选择备份并切换账号…」。','info')
+        else:
+            self._set_message(f'设备已连接，共检测到 {len(self.rows)} 份游戏。请先在上方列表选择要操作的那一份，再导出或导入账号备份。','info')
+
+    def export(self):
+        if self.pending:return
+        row=self._selected_row()
+        if not self._row_ready(row):
+            self._set_message('请先检测并选择一个与随包版本匹配、且已开启文件共享的游戏。','warn');return
+        if not self._allow():
+            self._set_message('请先等待主窗口当前步骤结束，再导出账号备份。','warn');return
+        suggested='乌鸦服账号备份_'+time.strftime('%Y%m%d-%H%M%S')+device.ACCOUNT_BACKUP_SUFFIX
+        save_options=dict(parent=self.window,title='保存账号备份',
+            defaultextension=device.ACCOUNT_BACKUP_SUFFIX,initialfile=suggested,
+            filetypes=[('乌鸦服账号备份','*'+device.ACCOUNT_BACKUP_SUFFIX),('所有文件','*.*')])
+        if self.last_export_dir:save_options['initialdir']=self.last_export_dir
+        path=filedialog.asksaveasfilename(**save_options)
+        if not path:return
+        path=str(path)
+        if not path.lower().endswith(device.ACCOUNT_BACKUP_SUFFIX):path+=device.ACCOUNT_BACKUP_SUFFIX
+        serial=self.serial
+        bundle=row['CFBundleIdentifier']
+        def work():
+            context=self._context(serial)
+            async def task():
+                return await asyncio.wait_for(device.export_account_backup(context,serial,bundle),timeout=30)
+            rowdata=asyncio.run(task())
+            data=rowdata['backup'];out=Path(path);temp=out.with_name(out.name+'.part')
+            try:
+                temp.write_bytes(data)
+                if temp.read_bytes()!=data:raise core.SetupError('写入备份文件后校验失败，请检查磁盘空间后重试。')
+                os.replace(temp,out)
+            finally:
+                try:
+                    if temp.exists():temp.unlink()
+                except OSError:pass
+            if out.read_bytes()!=data:raise core.SetupError('备份文件写入后读回不一致，请换一个保存位置重试。')
+            return {'path':str(out),'size':rowdata['size'],'sha256':rowdata['sha256']}
+        self.last_export_dir=str(Path(path).parent)
+        self._start('export','正在从手机读取当前账号并生成备份，请保持解锁和连接…',work)
+
+    def _export_done(self,info):
+        self.last_export_dir=str(Path(info['path']).parent)
+        self._set_message('已导出当前账号备份：\n'+info['path']+
+                          f"\n大小 {info['size']} 字节 · SHA-256 {info['sha256'][:16]}…\n备份文件含登录凭据，请自己妥善保管；换号时点右侧「选择备份并切换账号…」。",'ok')
+
+    def _prepare_backup_file(self,file):
+        try:
+            path=Path(file)
+            size=path.stat().st_size
+            if size<=0 or size>device.ACCOUNT_BACKUP_FILE_LIMIT:
+                raise core.SetupError('备份文件为空或过大，不是本安装器导出的账号备份。')
+            raw=path.read_bytes()
+        except OSError:
+            messagebox.showerror('无法读取备份文件','无法读取这个文件。请确认它还在原来的位置，并且没有被其他程序占用。',parent=self.window)
+            return None
+        except core.SetupError as exc:
+            messagebox.showerror('备份文件无法使用',str(exc),parent=self.window)
+            self._set_message(str(exc),'error');return None
+        try:
+            parsed=device.parse_account_backup(raw)
+        except core.SetupError as exc:
+            messagebox.showerror('备份文件无法使用',str(exc)+'\n\n请选择由本安装器「导出当前账号备份」生成的 .crows-account 文件。',parent=self.window)
+            self._set_message(str(exc),'error');return None
+        return parsed
+
+    def import_backup(self):
+        if self.pending:return
+        row=self._selected_row()
+        if not self._row_ready(row):
+            self._set_message('请先检测并选择一个与随包版本匹配、且已开启文件共享的游戏。','warn');return
+        if not self._allow():
+            self._set_message('请先等待主窗口当前步骤结束，再导入账号备份。','warn');return
+        open_options=dict(parent=self.window,title='选择账号备份文件',
+            filetypes=[('乌鸦服账号备份','*'+device.ACCOUNT_BACKUP_SUFFIX),('所有文件','*.*')])
+        if self.last_export_dir:open_options['initialdir']=self.last_export_dir
+        file=filedialog.askopenfilename(**open_options)
+        if not file:return
+        parsed=self._prepare_backup_file(file)
+        if parsed is None:return
+        lines=['即将把备份写入手机并切换账号。','',
+               '备份文件：'+Path(file).name,
+               '导出时间：'+(parsed['created_at'] or '未知'),
+               '备注：'+(parsed['note'] or '（无）')]
+        if parsed['game_version']:
+            lines.append(f"备份内游戏版本：{parsed['game_version']}（{parsed['game_build']}）")
+        lines += ['目标游戏：'+row['CFBundleIdentifier'],'',
+                  '· 会覆盖手机上当前游戏的 smc_login.json；程序会先把当前账号自动备份到电脑。',
+                  '· 请先在手机上从多任务界面划掉游戏，并保持解锁、数据线连接稳定。',
+                  '· 切换完成后打开游戏核对角色；如果角色不对，可点「导回切换前的账号」。','',
+                  '确认现在切换吗？']
+        if not messagebox.askyesno('确认切换账号','\n'.join(lines),default=messagebox.NO,parent=self.window):return
+        self._run_import(self.serial,row['CFBundleIdentifier'],parsed['content'],parsed['note'],undo=False)
+
+    def _run_import(self,serial,bundle,content,note,undo=False):
+        def work():
+            context=self._context(serial)
+            async def task():
+                return await asyncio.wait_for(device.import_account_backup(context,serial,bundle,content,note=note),timeout=30)
+            return asyncio.run(task())
+        title=('正在把切换前的账号导回手机，请保持解锁和连接…' if undo
+               else '正在备份当前账号并写入所选备份，请保持解锁和连接…')
+        self.last_target=(serial,bundle)
+        self._start('undo' if undo else 'import',title,work)
+
+    def _import_done(self,result,undo=False):
+        previous=result.get('previous') or {}
+        self.last_previous=previous
+        if undo:
+            title='已导回切换前的账号！请打开游戏核对角色。'
+            if previous.get('present'):
+                detail='刚才的账号已自动备份到：\n'+str(previous.get('path',''))+'\n如果还想换回去，可以再点「导回切换前的账号」。'
+            else:
+                detail='手机上现在没有账号文件。'
+        else:
+            title='账号已切换！请打开游戏核对角色。'
+            if previous.get('present'):
+                detail='切换前的账号已自动备份到：\n'+str(previous.get('path',''))+'\n如果角色不对，可以点「导回切换前的账号」。'
+            else:
+                detail='手机上原来没有账号文件；没有可自动导回的旧账号。'
+        self._set_message(title+'\n'+detail,'ok')
+        try:
+            self.guide.session.installation_verified=False
+            self.guide.session.game_closed_confirmed=False
+        except Exception:
+            pass
+
+    def undo(self):
+        if self.pending:return
+        prev=self.last_previous
+        if not (prev and prev.get('present') and Path(prev.get('path','')).is_file()):
+            messagebox.showinfo('没有可导回的账号','当前没有可导回的切换前账号备份。可以重新导入之前的导出文件来换回。',parent=self.window)
+            return
+        if not self._allow():
+            self._set_message('请先等待主窗口当前步骤结束，再导回账号。','warn');return
+        try:
+            content=Path(prev['path']).read_bytes()
+        except OSError:
+            messagebox.showerror('无法读取切换前备份','切换前的账号备份文件读取失败，请重新导入之前导出的备份文件。',parent=self.window)
+            return
+        if not messagebox.askyesno('导回切换前的账号',
+            '将把切换前的账号重新写入手机，并覆盖当前账号。\n\n请先在手机上从多任务界面划掉游戏，并保持解锁、连接稳定。\n\n确认导回吗？',
+            default=messagebox.NO,parent=self.window):return
+        serial,bundle=self.last_target or (self.serial,(self._selected_row() or {}).get('CFBundleIdentifier',''))
+        if not serial or not bundle:
+            self._set_message('找不到刚才切换的设备或游戏，请重新检测后再试。','warn');return
+        self._run_import(serial,bundle,content,'撤销切换',undo=True)
+
+    def _poll(self):
+        try:
+            if not self.window.winfo_exists():return
+        except tk.TclError:
+            return
+        try:status,action,payload=self.events.get_nowait()
+        except queue.Empty:
+            try:self.window.after(100,self._poll)
+            except tk.TclError:pass
+            return
+        self.pending=False
+        self.busy_action=''
+        if status=='error':
+            if action=='scan':self.device_var.set('未检测到可用的设备或游戏。')
+            self._set_message(payload,'error')
+            self._refresh_controls()
+            return
+        try:
+            if action=='scan':self._scan_done(payload)
+            elif action=='export':self._export_done(payload)
+            elif action=='import':self._import_done(payload,undo=False)
+            elif action=='undo':self._import_done(payload,undo=True)
+        except Exception:
+            self._set_message('处理结果时出现问题，请关闭本窗口后重试。','error')
+        self._refresh_controls()
+
+    def open_folder(self):
+        path=self.guide.private/'private-backups'
+        if path.exists():
+            try:os.startfile(path)
+            except OSError:messagebox.showinfo('账号备份文件夹',str(path),parent=self.window)
+        else:
+            messagebox.showinfo('还没有账号备份','导出账号或切换账号后，自动备份会保存在：\n'+str(path),parent=self.window)
+
+    def close(self):
+        if self.pending:
+            self._set_message('正在处理账号文件，请等提示完成后再关闭窗口。','warn')
+            return
+        try:self.window.grab_release()
+        except tk.TclError:pass
+        self.guide._account_dialog_open=False
+        self.guide._account_dialog=None
+        try:self.window.destroy()
+        except tk.TclError:pass
+        try:self.guide._schedule_device_tick(300)
+        except Exception:pass
 
 
 def draw_theme_preview(canvas,key,W=320,H=118,custom_path=''):
@@ -2389,9 +2859,10 @@ class FirstRunIntro:
             ('三、续签与账号保护', 'h2'),
             ('· 游戏能玩后，点卡片 03「只配置续签」按提示续签；免费签名通常 7 天，到期前完成续签。', 'body'),
             ('· 已有角色请先备份 smc_login.json，不要卸载原游戏，不要改应用标识，不要把账号文件或配对文件发给别人。', 'body'),
+            ('· 想换账号：在首页底部点「备份 / 切换账号」，先把当前账号导出成备份；换号时导入对应备份即可，导入前会自动备份当前账号，也可以一键导回。', 'body'),
             ('四、一定要记住的安全提醒', 'h2'),
             ('· 本向导不会索要你的 Apple 密码、验证码或证书；只在 iLoader 窗口里由你亲自登录。', 'warn'),
-            ('· 如果 Apple ID 登录报错（503、验证失败、验证码收不到、一直登录不上），请先记下具体报错和错误码：可能是账户、网络或 Apple 服务问题，也可能是 iLoader 需要更新；请按「安装诊断」核对，或到 github.com/nab138/iloader/releases 查看新版说明。', 'warn'),
+            ('· 如果 Apple ID 登录报错（503、验证失败、验证码收不到、一直登录不上），很可能是 iLoader 需要更新了：请到 github.com/nab138/iloader/releases 查看新版说明。', 'warn'),
             ('· 下载/安装约需 7.1 GB（安装包 3.60 GB + 离线资源 3.49 GB），另需约 1.5 GB 临时空间：手机至少留 8.6 GB，建议 12 GB。', 'warn'),
             ('· 电脑临时盘空间不足（错误 112）时，在 iLoader 步骤点「空间不足 / 错误 112」，换一个空间大的本地盘目录。', 'warn'),
             ('· 配置不达标或空间不足时，向导会弹窗提醒并默认不继续；请先按提示清理空间或更换设备。', 'warn'),
@@ -2617,10 +3088,11 @@ def main():
     parser.add_argument('--check-transition',action='store_true')
     parser.add_argument('--check-device',action='store_true')
     parser.add_argument('--check-first-run',action='store_true')
+    parser.add_argument('--check-account',action='store_true')
     parser.add_argument('--test-launch-loader',action='store_true')
     parser.add_argument('--result-file',type=Path)
     args=parser.parse_args()
-    if args.self_test or args.audit_files or args.inspect_components or args.inspect_tools or args.check_ui or args.check_transition or args.check_device or args.check_first_run or args.test_launch_loader:
+    if args.self_test or args.audit_files or args.inspect_components or args.inspect_tools or args.check_ui or args.check_transition or args.check_device or args.check_first_run or args.check_account or args.test_launch_loader:
         if args.self_test:
             import guide_tests
             result=guide_tests.run()
@@ -2636,6 +3108,9 @@ def main():
         elif args.check_first_run:
             from update_tests import check_first_run
             result=check_first_run()
+        elif args.check_account:
+            from update_tests import check_account
+            result=check_account()
         elif args.test_launch_loader:
             result=launch_loader_selftest()
         elif args.inspect_tools:

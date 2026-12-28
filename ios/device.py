@@ -1,7 +1,9 @@
 """USB-only device operations, explicitly bound to a selected device and app."""
 from contextlib import asynccontextmanager
 import asyncio
+import base64
 import hashlib
+import json
 from pathlib import Path
 import re
 import time
@@ -454,6 +456,206 @@ async def backup_account(context, serial, bundle, app, phase):
     context.save(account_baselines=history,**{phase: result})
     context.emit('账号已备份到本机 private-backups；不会上传或写入公开日志。')
     return result
+
+
+# ---- Explicit account backup export / import (account switching) ----
+# The backup wrapper is a plain JSON file chosen by the user; its content is the exact
+# bytes of smc_login.json, base64 encoded, with size and SHA-256 for integrity checks.
+ACCOUNT_FILE = '/Documents/smc_login.json'
+ACCOUNT_BACKUP_FORMAT = 'crow-account-backup'
+ACCOUNT_BACKUP_VERSION = 1
+ACCOUNT_BACKUP_SUFFIX = '.crows-account'
+ACCOUNT_BACKUP_MAX_BYTES = 1024 ** 2
+ACCOUNT_BACKUP_FILE_LIMIT = 2 * 1024 ** 2
+
+
+def account_digest(content):
+    return hashlib.sha256(bytes(content)).hexdigest()
+
+
+def _account_content(content):
+    if not isinstance(content, (bytes, bytearray)):
+        raise SetupError('账号内容格式异常，已停止。')
+    content = bytes(content)
+    if not 0 < len(content) <= ACCOUNT_BACKUP_MAX_BYTES:
+        raise SetupError('账号文件为空或大小异常，已停止。请保留原游戏和备份。')
+    return content
+
+
+def build_account_backup(content, *, note='', created_at=None, game_version='', game_build=''):
+    """Wrap raw smc_login.json bytes in a portable, hash-checked backup file."""
+    content = _account_content(content)
+    record = {
+        'format': ACCOUNT_BACKUP_FORMAT,
+        'format_version': ACCOUNT_BACKUP_VERSION,
+        'created_at': created_at or time.strftime('%Y-%m-%d %H:%M:%S'),
+        'game_version': str(game_version or ''),
+        'game_build': str(game_build or ''),
+        'note': ' '.join(str(note or '').split())[:60],
+        'size': len(content),
+        'sha256': account_digest(content),
+        'content_base64': base64.b64encode(content).decode('ascii'),
+    }
+    return (json.dumps(record, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+
+
+def parse_account_backup(raw):
+    """Validate a backup file and return its content and metadata. Never touches a device."""
+    if not isinstance(raw, (bytes, bytearray)) or not raw or len(raw) > ACCOUNT_BACKUP_FILE_LIMIT:
+        raise SetupError('备份文件为空或过大，不是本安装器导出的账号备份。')
+    try:
+        data = json.loads(bytes(raw).decode('utf-8-sig'))
+    except Exception:
+        raise SetupError('无法读取这个备份文件。请选择由本安装器导出的 .crows-account 文件。') from None
+    if not isinstance(data, dict) or data.get('format') != ACCOUNT_BACKUP_FORMAT:
+        raise SetupError('这不是本安装器导出的账号备份文件。')
+    if data.get('format_version') != ACCOUNT_BACKUP_VERSION:
+        raise SetupError('不支持这个备份文件的版本，请使用当前安装器重新导出。')
+    encoded = data.get('content_base64')
+    if not isinstance(encoded, str) or not encoded:
+        raise SetupError('备份文件缺少账号内容，已拒绝导入。')
+    try:
+        content = base64.b64decode(encoded.encode('ascii'), validate=True)
+    except Exception:
+        raise SetupError('备份文件内容编码无效，已拒绝导入。') from None
+    content = _account_content(content)
+    if data.get('size') != len(content):
+        raise SetupError('备份文件大小校验失败，可能已损坏或被改动，已拒绝导入。')
+    sha = account_digest(content)
+    if not isinstance(data.get('sha256'), str) or data['sha256'].lower() != sha:
+        raise SetupError('备份文件 SHA-256 校验失败，可能已损坏或被改动，已拒绝导入。')
+    return {
+        'content': content,
+        'sha256': sha,
+        'size': len(content),
+        'created_at': str(data.get('created_at') or ''),
+        'note': str(data.get('note') or '')[:60],
+        'game_version': str(data.get('game_version') or ''),
+        'game_build': str(data.get('game_build') or ''),
+    }
+
+
+async def export_account_from_app(context, app):
+    """Read smc_login.json from an already-open app container. Read-only."""
+    if not await rpc(app.exists(ACCOUNT_FILE)):
+        raise SetupError('手机上这个游戏还没有账号登录文件（smc_login.json）。请先用你的账号打开一次游戏并完成登录，再回来导出。')
+    content = await read_login_file(context, app)
+    return {'content': content, 'sha256': account_digest(content), 'size': len(content)}
+
+
+async def export_account_backup(context, serial, bundle, note=''):
+    from pymobiledevice3.services.house_arrest import HouseArrestService
+    game_bundle(bundle)
+    async with connect(serial) as client:
+        await validate_game(client, bundle, context.manifest)
+        context.check()
+        async with await rpc(HouseArrestService.create(client, bundle, documents_only=True)) as app:
+            row = await export_account_from_app(context, app)
+    manifest = context.manifest or {}
+    row['backup'] = build_account_backup(
+        row['content'], note=note,
+        game_version=manifest.get('app_version', ''), game_build=manifest.get('app_build', ''))
+    row.update(serial=serial, bundle=bundle)
+    return row
+
+
+def _write_private_backup(context, content, tag):
+    base = Path(getattr(context, 'backup_directory', context.directory / 'private-backups'))
+    name = time.strftime('%Y%m%d-%H%M%S') + '-' + tag + '-' + uuid.uuid4().hex[:8]
+    root = base / name
+    root.mkdir(parents=True, exist_ok=False)
+    target = root / 'smc_login.json'
+    with target.open('xb') as stream:
+        stream.write(content)
+        stream.flush()
+    if target.read_bytes() != content:
+        raise SetupError('本机账号备份回读不一致，已停止，未改动手机上的账号。')
+    return target
+
+
+async def apply_account_switch(context, serial, bundle, app, content, note=''):
+    """Write smc_login.json into an open app container, with automatic backup and rollback."""
+    content = _account_content(content)
+    new_sha = account_digest(content)
+    if await rpc(app.exists(ACCOUNT_FILE)):
+        old = await read_login_file(context, app)
+        old_sha = account_digest(old)
+        previous_path = str(_write_private_backup(context, old, 'before-switch'))
+        previous = {'present': True, 'path': previous_path, 'sha256': old_sha}
+    else:
+        previous = {'present': False, 'path': '', 'sha256': ''}
+    token = uuid.uuid4().hex[:10]
+    temp = '/Documents/smc_login.json.import-' + token
+    old_remote = '/Documents/smc_login.json.crows-old-' + token
+    moved_old = False
+    try:
+        handle = await rpc(app.fopen(temp, 'w'))
+        try:
+            for offset in range(0, len(content), 65536):
+                context.check()
+                block = content[offset:offset + 65536]
+                await rpc(app.fwrite(handle, block))
+        finally:
+            await rpc(app.fclose(handle))
+        if await regular_file(app, temp, ACCOUNT_BACKUP_MAX_BYTES) != len(content):
+            raise SetupError('暂存账号文件大小不符，未改动手机上的原账号。')
+        if await rpc(app.get_file_contents(temp)) != content:
+            raise SetupError('暂存账号文件读回不一致，未改动手机上的原账号。')
+        if await rpc(app.exists(ACCOUNT_FILE)):
+            await rpc(app.rename(ACCOUNT_FILE, old_remote))
+            moved_old = True
+        try:
+            await rpc(app.rename(temp, ACCOUNT_FILE))
+        except Exception:
+            if moved_old and not await rpc(app.exists(ACCOUNT_FILE)) and await rpc(app.exists(old_remote)):
+                try:
+                    await rpc(app.rename(old_remote, ACCOUNT_FILE))
+                except Exception:
+                    pass
+            raise SetupError('替换手机上的账号文件失败，原账号已保留，未完成切换。') from None
+        if await read_login_file(context, app) != content:
+            try:
+                await rpc(app.rm(ACCOUNT_FILE, force=True))
+                if moved_old and await rpc(app.exists(old_remote)):
+                    await rpc(app.rename(old_remote, ACCOUNT_FILE))
+            except Exception:
+                pass
+            raise SetupError('写入后读回校验不一致，已停止；切换前的账号备份保留在本机 private-backups。')
+        if moved_old and await rpc(app.exists(old_remote)):
+            try:
+                await rpc(app.rm(old_remote, force=True))
+            except Exception:
+                pass
+    finally:
+        try:
+            if await rpc(app.exists(temp)):
+                await rpc(app.rm(temp, force=True))
+        except Exception:
+            pass
+    new_path = str(_write_private_backup(context, content, 'imported'))
+    journal = json.loads(context.journal.read_text(encoding='utf-8')) if context.journal.exists() else {}
+    history = account_history(journal)
+    key = hashlib.sha256((serial + '|' + bundle).encode()).hexdigest()
+    history[key] = {'present': True, 'device': serial, 'bundle': bundle, 'path': new_path,
+                    'sha256': new_sha, 'source': 'account_switch'}
+    summary = {'device': serial, 'bundle': bundle, 'previous': previous, 'new_sha256': new_sha,
+               'new_backup_path': new_path, 'changed_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+               'note': ' '.join(str(note or '').split())[:60]}
+    context.save(account_baselines=history, account_switch=summary)
+    context.emit('账号已切换并通过读回校验；切换前的账号已备份到本机 private-backups。', 1)
+    return {'serial': serial, 'bundle': bundle, 'previous': previous, 'backup_path': new_path,
+            'sha256': new_sha, 'note': summary['note'], 'changed_at': summary['changed_at']}
+
+
+async def import_account_backup(context, serial, bundle, content, note=''):
+    content = _account_content(content)
+    game_bundle(bundle)
+    from pymobiledevice3.services.house_arrest import HouseArrestService
+    async with connect(serial) as client:
+        await validate_game(client, bundle, context.manifest)
+        context.check()
+        async with await rpc(HouseArrestService.create(client, bundle, documents_only=True)) as app:
+            return await apply_account_switch(context, serial, bundle, app, content, note=note)
 
 
 async def backup_before_install(context, serial, bundle):

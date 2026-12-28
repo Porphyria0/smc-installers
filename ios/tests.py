@@ -47,6 +47,20 @@ class FakeAfc:
     async def set_file_contents(self, path, data):
         self.files[path] = data
 
+    async def rm(self, path, force=False):
+        if path in self.files:
+            del self.files[path]
+            return [path]
+        if path in self.dirs:
+            self.dirs.discard(path)
+            for name in list(self.files):
+                if name.startswith(path + '/'):
+                    del self.files[name]
+            return [path]
+        if not force:
+            raise FileNotFoundError(path)
+        return []
+
     async def makedirs(self, path):
         self.dirs.add(path)
 
