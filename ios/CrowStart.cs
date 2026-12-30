@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Standalone .NET Framework launcher: no Python or Apple/device operations.
+// Original launcher by 卟啉君; revision (iLoader 2.4.8 edition, UI/flow fixes) by 王八、寒枭.
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -13,8 +14,8 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("乌鸦服 iPhone 与 iPad 安装向导")]
-[assembly: AssemblyVersion("0.4.3.0")]
-[assembly: AssemblyFileVersion("0.4.3.0")]
+[assembly: AssemblyVersion("0.4.4.0")]
+[assembly: AssemblyFileVersion("0.4.4.0")]
 
 class CrowStart
 {
@@ -57,7 +58,7 @@ class CrowStart
                 else throw new ArgumentException("Unknown argument");
             }
             string root = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-            report["launcher_version"] = "0.4.3";
+            report["launcher_version"] = "0.4.4";
             report["windows_version"] = Environment.OSVersion.Version.ToString();
             report["os_is_64_bit"] = Environment.Is64BitOperatingSystem;
             report["device_or_network_operations"] = 0;

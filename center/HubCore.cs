@@ -21,10 +21,12 @@ internal sealed class Package
 
 internal static class HubCore
 {
-    internal const string HubVersion = "0.1.1";
-    internal const string IOSVersion = "0.4.3";
-    internal const string IOSDownload = "https://pd.qq.com/s/52m61uxmki";
-    internal const string IOSUpdateRoot = "Crow-iOS-Update-0.4.3";
+    internal const string HubVersion = "0.1.2";
+    internal const string IOSVersion = "0.4.4";
+    internal const string IOSDownload = "https://pd.qq.com/s/7sowhwjzks";
+    internal const string IOSFullRoot = "Crow-iOS-All-in-One-" + IOSVersion;
+    internal const string IOSUpdateRoot = "Crow-iOS-Update-" + IOSVersion;
+    internal const string PreviousUpdateRoot = "Crow-iOS-Update-0.4.3";
     internal const string Launcher = "启动安装向导.exe";
     internal const string Creator = "https://space.bilibili.com/226055035";
     internal const string AccountGuide = "https://irfanfahmi.com/smc/accounts/";
@@ -39,8 +41,10 @@ internal static class HubCore
         new Package("Android", "安卓 v4.0 · 资源包 1/3", "7cbe336ed7bd264c2050cca482c38b6b0014293c5a151b5db8eebae531eea35d"),
         new Package("Android", "安卓 v4.0 · 资源包 2/3", "8dee7de17204e555ad00b12270e30d3985338c884e824ab540eb6543aa13ce12"),
         new Package("Android", "安卓 v4.0 · 资源包 3/3", "39404c20e81658cd9a206f71bd95f54c2dc2fd0acd1284979cd52c05989f7577"),
+        new Package("iOS", "iOS " + IOSVersion + " · 完整包", "9e9c2658ea4494625cbc4a15fe3d2423041bfb1341ddec1e8b4cd3d70876b747", IOSFullRoot),
+        new Package("iOS", "iOS " + IOSVersion + " · 小更新", "3fad280af8a5493d07ae2395c074ababcf9c4fa0364196f2fddbaa2b825a4201", IOSUpdateRoot),
         new Package("iOS", "iOS 0.4.3 · 完整包", "dc4398396f5fe4df08f1ce32b6588106b6dd23f97935a124599b99a47bf7834a", "Crow-iOS-All-in-One-0.4.3"),
-        new Package("iOS", "iOS 0.4.3 · 小更新", "8b8fb02353259b431da46417652ac32cc25c9b34805f67cf1e9945126c35a6ee", IOSUpdateRoot),
+        new Package("iOS", "iOS 0.4.3 · 小更新", "8b8fb02353259b431da46417652ac32cc25c9b34805f67cf1e9945126c35a6ee", PreviousUpdateRoot),
         new Package("iOS", "iOS 0.4.2 · 完整包", "92ed4cd459f0fc018bf688898b5d01749ce350c0b4ae1ebc7e431a6779bc6c86", "Crow-iOS-All-in-One-0.4.2"),
         new Package("iOS", "iOS 0.4.1 · 诊断版完整包", "467ff1b7349fe85793f289707b6662800dc9eff62dd60fca9dcad15da45a5a0b", "Crow-iOS-All-in-One-0.4.1"),
         new Package("iOS", "iOS 0.4.1 · 原版完整包", "d50cc577b5eb959fde49bf276445b43a60fb8d5fd8e0151f75757aed78cf37fe", "Crow-iOS-All-in-One-0.4.1"),

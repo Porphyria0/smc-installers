@@ -1,10 +1,15 @@
-"""Local, read-only troubleshooting for the guided installer."""
+"""Local, read-only troubleshooting for the guided installer.
+
+Original work: 卟啉君. Revision for iLoader 2.4.8 and UI/flow fixes: 王八、寒枭.
+"""
 from dataclasses import dataclass
 import re
 import tkinter as tk
 from tkinter import ttk
 from urllib.parse import urlsplit
 import webbrowser
+
+import core
 
 
 APPLE_STATUS = ('查看 Apple 系统状态', 'https://www.apple.com/support/systemstatus/')
@@ -41,7 +46,7 @@ TOPICS = {
         '回首页选择安装方式。小更新请先选择旧完整版或其中的 game-files（游戏文件夹）。'),
     'components': Topic(WINDOWS, 'iLoader 打不开 / 缺少 Windows 组件',
         '点击后没有窗口、出现空白窗口，或向导提示缺驱动、WebView2 或运行库。',
-        ('先完全退出原来打开的 iLoader。向导直接启动随包的 2.4.5 版。',
+        (f'先完全退出原来打开的 iLoader。向导直接启动随包的 {core.current_loader_version()} 版。',
          '根据向导提示安装完整版中的官方组件。设备驱动用 iTunes，白屏时查网页显示组件（WebView2），缺运行库时点「运行库修复工具」。',
          '官方安装器要求重启时，先重启电脑，再打开本向导。'),
         '点「安装完成，重新检查」，回到设备步骤再打开 iLoader。', (LOADER,)),
@@ -145,7 +150,8 @@ TOPICS = {
         '导入时被退回主屏幕，或提示空间不足。可用储存空间与运行内存是两项检查。',
         ('在 iPhone/iPad 储存空间和 SideStore 的 Storage Explorer 看占用，先保留现有游戏、存档和配对文件。',
          'Clear Data Cache… 会清除临时文件及已卸载应用的备份；先核对再决定是否使用。',
-         '曾有一台 iPhone 用旧版 iLoader 2.4.1、原 Apple 账户和原应用标识覆盖 SideStore 后成功。本包使用 2.4.5，不能保证解决闪退。'),
+         f'曾有一台 iPhone 用旧版 iLoader 2.4.1、原 Apple 账户和原应用标识覆盖 SideStore 后成功。本包使用 {core.current_loader_version()}，不能保证解决闪退。'
+         '如果 Apple ID 登录时报错，先区分账户、网络、Apple 服务状态和 iLoader 版本问题，并保留具体报错；也可能是 iLoader 需要更新，可查看上方「iLoader 项目」页面的新版本。'),
         '覆盖后重新检查配对并刷新 SideStore，再导入同一游戏 IPA。', (STORE,)),
     'renew': Topic(RENEW, '拔线刷新失败 / 签名已过期',
         'USB 拔掉后刷新失败、剩余天数没变化，或 SideStore 已经打不开。',
@@ -207,57 +213,89 @@ def identify_error(text: str) -> str | None:
     return CODES[match[1]] if match else None
 
 
+NAVY = '#102a43'
+BG = '#edf3f7'
+CARD = '#ffffff'
+BORDER = '#d5e2eb'
+INK = '#16324a'
+BODY = '#3f5d76'
+TEAL = '#0b7a73'
+TEAL_DARK = '#065e59'
+
+
 class DiagnosticsWindow:
     def __init__(self, parent, topic):
         self.window = tk.Toplevel(parent)
-        self.window.title('安装诊断 · 卟啉君制作')
+        self.window.title('安装诊断 · ' + core.CREDITS)
         self.window.transient(parent)
-        self.window.geometry('920x650')
-        self.window.minsize(740, 520)
-        frame = ttk.Frame(self.window, padding=18)
+        self.window.configure(bg=BG)
+        self.window.geometry('960x690')
+        self.window.minsize(760, 540)
+        style = ttk.Style(self.window)
+        style.configure('Diag.TFrame', background=BG)
+        style.configure('Diag.TLabel', background=BG, foreground=INK, font=('Microsoft YaHei UI', 10))
+        style.configure('Diag.TButton', padding=(11, 6), background=CARD, foreground=INK,
+                        bordercolor=BORDER, lightcolor=CARD, darkcolor=CARD, font=('Microsoft YaHei UI', 9))
+        style.map('Diag.TButton', background=[('active', '#e2f1ef')], bordercolor=[('active', '#9cc9c5')])
+        style.configure('DiagPrimary.TButton', padding=(14, 7), background=TEAL, foreground='white',
+                        bordercolor=TEAL, lightcolor=TEAL, darkcolor=TEAL, font=('Microsoft YaHei UI', 10, 'bold'))
+        style.map('DiagPrimary.TButton', background=[('active', TEAL_DARK)])
+        style.configure('Diag.Treeview', background=CARD, fieldbackground=CARD, foreground=INK,
+                        rowheight=31, font=('Microsoft YaHei UI', 10), borderwidth=0)
+        style.map('Diag.Treeview', background=[('selected', TEAL)], foreground=[('selected', 'white')])
+        header = tk.Frame(self.window, bg=NAVY, padx=20, pady=12)
+        header.pack(fill='x')
+        tk.Label(header, text='安装诊断', bg=NAVY, fg='white',
+                 font=('Microsoft YaHei UI', 17, 'bold')).pack(side='left')
+        tk.Label(header, text=f'{core.CREDITS}   ·   iLoader {core.current_loader_version()}', bg=NAVY, fg='#a9d6d3',
+                 font=('Microsoft YaHei UI', 9)).pack(side='right')
+        frame = ttk.Frame(self.window, padding=(18, 14, 18, 14), style='Diag.TFrame')
         frame.pack(fill='both', expand=True)
-        ttk.Label(frame, text='安装诊断', font=('Microsoft YaHei UI', 19, 'bold')).pack(anchor='w')
-        ttk.Label(frame, text='按步骤选遇到的问题，或粘贴错误的第一行查找。').pack(anchor='w', pady=(4, 12))
-        search = ttk.Frame(frame)
+        ttk.Label(frame, text='按步骤选遇到的问题，或粘贴报错的第一行查找。', style='Diag.TLabel').pack(anchor='w', pady=(0, 10))
+        search = ttk.Frame(frame, style='Diag.TFrame')
         search.pack(fill='x', pady=(0, 4))
         limit = self.window.register(lambda proposed: len(proposed) <= MAX_ERROR)
-        self.entry = ttk.Entry(search, validate='key', validatecommand=(limit, '%P'))
-        self.entry.pack(side='left', fill='x', expand=True)
+        self.entry = ttk.Entry(search, validate='key', validatecommand=(limit, '%P'), font=('Microsoft YaHei UI', 10))
+        self.entry.pack(side='left', fill='x', expand=True, ipady=3)
         self.entry.bind('<Return>', lambda _: self.search())
-        ttk.Button(search, text='查找错误', command=self.search).pack(side='left', padx=(8, 0))
+        ttk.Button(search, text='查找错误', command=self.search, style='DiagPrimary.TButton').pack(side='left', padx=(8, 0))
         self.hint = tk.StringVar(value='可直接输入 503、112、1004、1006、1412 或 1414；完整错误行可区分 Apple 503。')
-        ttk.Label(frame, textvariable=self.hint, wraplength=680).pack(anchor='w', pady=(0, 10))
+        tk.Label(frame, textvariable=self.hint, bg='#e7f1f5', fg='#36546d', anchor='w', justify='left',
+                 padx=10, pady=5, wraplength=680, font=('Microsoft YaHei UI', 9)).pack(fill='x', pady=(6, 10))
         panes = ttk.Panedwindow(frame, orient='horizontal')
         panes.pack(fill='both', expand=True)
-        left = ttk.Frame(panes)
+        left = tk.Frame(panes, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
         panes.add(left, weight=0)
-        self.tree = ttk.Treeview(left, show='tree', selectmode='browse', height=18)
-        self.tree.column('#0', width=290, minwidth=200, stretch=True)
+        self.tree = ttk.Treeview(left, show='tree', selectmode='browse', height=18, style='Diag.Treeview')
+        self.tree.column('#0', width=300, minwidth=210, stretch=True)
         bar = ttk.Scrollbar(left, orient='vertical', command=self.tree.yview)
         self.tree.configure(yscrollcommand=bar.set)
         bar.pack(side='right', fill='y')
         self.tree.pack(side='left', fill='both', expand=True)
-        right = ttk.Frame(panes, padding=(14, 0, 0, 0))
+        right = tk.Frame(panes, bg=CARD, highlightthickness=1, highlightbackground=BORDER, padx=16, pady=12)
         panes.add(right, weight=1)
         self.title = tk.StringVar()
-        ttk.Label(right, textvariable=self.title, wraplength=410,
-                  font=('Microsoft YaHei UI', 14, 'bold')).pack(anchor='w', pady=(0, 8))
-        content = ttk.Frame(right)
+        tk.Label(right, textvariable=self.title, wraplength=430, bg=CARD, fg=INK, justify='left', anchor='w',
+                 font=('Microsoft YaHei UI', 14, 'bold')).pack(anchor='w', pady=(0, 6))
+        self.links = ttk.Frame(right)
+        self.links.pack(side='bottom', fill='x', pady=(8, 0))
+        content = tk.Frame(right, bg=CARD)
         content.pack(fill='both', expand=True)
         self.article = tk.Text(content, wrap='char', font=('Microsoft YaHei UI', 10),
-                               relief='flat', padx=10, pady=8, state='disabled', width=24, height=8)
+                               relief='flat', padx=4, pady=4, state='disabled', width=24, height=8,
+                               bg=CARD, fg=BODY, spacing1=2, spacing3=4, cursor='arrow')
         scrollbar = ttk.Scrollbar(content, command=self.article.yview)
         self.article.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side='right', fill='y')
-        self.article.pack(fill='both', expand=True)
-        self.article.tag_configure('heading', font=('Microsoft YaHei UI', 10, 'bold'), spacing1=4)
-        self.links = ttk.Frame(right)
-        self.links.pack(side='bottom', fill='x', before=content, pady=(6, 0))
+        self.article.pack(side='left', fill='both', expand=True)
+        self.article.tag_configure('heading', font=('Microsoft YaHei UI', 10, 'bold'), foreground=TEAL_DARK,
+                                   spacing1=8, spacing3=2)
+        self.tree.tag_configure('group', font=('Microsoft YaHei UI', 10, 'bold'), foreground=TEAL_DARK)
         groups = {}
         for key, row in TOPICS.items():
             if row.group not in groups:
-                groups[row.group] = self.tree.insert('', 'end', text=row.group, open=True)
-            self.tree.insert(groups[row.group], 'end', iid=key, text=row.title)
+                groups[row.group] = self.tree.insert('', 'end', text='  ' + row.group, open=True, tags=('group',))
+            self.tree.insert(groups[row.group], 'end', iid=key, text='   ' + row.title)
         self.tree.bind('<<TreeviewSelect>>', self.selection_changed)
         self.choose(topic)
         self.window.focus_set()
@@ -298,5 +336,5 @@ class DiagnosticsWindow:
         for child in self.links.winfo_children():
             child.destroy()
         for i, (label, url) in enumerate(row.links):
-            ttk.Button(self.links, text=label, command=lambda target=url: webbrowser.open(target)).grid(
-                row=i//2, column=i%2, sticky='w', padx=(0, 6), pady=1)
+            ttk.Button(self.links, text=label, command=lambda target=url: webbrowser.open(target), style='Diag.TButton').grid(
+                row=i // 2, column=i % 2, sticky='w', padx=(0, 6), pady=2)

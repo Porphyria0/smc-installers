@@ -47,6 +47,20 @@ class FakeAfc:
     async def set_file_contents(self, path, data):
         self.files[path] = data
 
+    async def rm(self, path, force=False):
+        if path in self.files:
+            del self.files[path]
+            return [path]
+        if path in self.dirs:
+            self.dirs.discard(path)
+            for name in list(self.files):
+                if name.startswith(path + '/'):
+                    del self.files[name]
+            return [path]
+        if not force:
+            raise FileNotFoundError(path)
+        return []
+
     async def makedirs(self, path):
         self.dirs.add(path)
 
@@ -71,6 +85,17 @@ class FakeAfc:
 
     async def fclose(self, handle):
         del self.handles[handle]
+
+    async def link(self, source, target, type_):
+        if int(type_) != 1:
+            raise AssertionError('only hard links are safe for publishing')
+        if await self.exists(target):
+            raise FileExistsError(target)
+        self.files[target] = self.files[source]
+
+    async def rm_single(self, path):
+        del self.files[path]
+        return True
 
     async def rename(self, source, target):
         if self.fail_activation and 'staging' in source and target == '/Documents/extend':

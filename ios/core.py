@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import concurrent.futures
 from contextlib import contextmanager
+import gc
 import hashlib
 from html.parser import HTMLParser
 import json
@@ -26,9 +27,27 @@ BLOCK = 4 * 1024**2
 MAX32 = 0xFFFFFFFF
 GAME_PREFIX = 'com.netease.g93na'
 STORE_PREFIX = 'com.SideStore.SideStore'
-VERSION = '0.4.3'
-LOADER_VERSION = '2.4.5'
+VERSION = '0.4.4'
+LOADER_VERSION = '2.4.8'
+ORIGINAL_AUTHOR = '卟啉君'
+MODIFIERS = '王八、寒枭'
+CREDITS = f'原创 {ORIGINAL_AUTHOR} · 修改 {MODIFIERS}'
 GAME_IPA = 'SMC-Crow-Offline-SideStore.ipa'
+
+# One canonical Apple ID login hint, reused by the first-run intro, the sign page,
+# the diagnostics window and the offline guides so they can never disagree.
+# It keeps the concrete error first and separates the four possible causes.
+LOGIN_HINT_SHORT = 'Apple ID 登录报错时，记下错误码，点「安装诊断」查看原因。'
+LOGIN_HINT_FULL = (
+    '如果 Apple ID 登录报错，先记下具体报错文字和错误码，再按下面区分原因：\n'
+    '· 账户问题（密码不符、账号被锁、验证码收不到）：改用原 Apple 账户在可信设备上重试，'
+    '或按提示解锁/等待冷却；不要反复尝试。\n'
+    '· 网络问题（超时、连接失败、证书验证失败）：换一个网络、核对系统日期时间后再试。\n'
+    '· Apple 服务问题（HTTP 503、gsa.apple.com 无响应）：稍等片刻后重新打开 iLoader 再登录。\n'
+    '· iLoader 版本问题（同一账户在网页能登录、只有 iLoader 一直失败）：'
+    '到 github.com/nab138/iloader/releases 查看新版说明后再试。\n'
+    '求助时把报错原文（去掉密码、验证码、邮箱）放进「安装诊断」或复制求助信息，才能判断是哪一类。'
+)
 
 
 class SetupError(Exception):
@@ -51,8 +70,57 @@ def load_manifest():
     return json.loads((resource_root() / 'manifest.json').read_text(encoding='utf-8'))
 
 
+def current_loader_version():
+    """iLoader version currently installed in tools/ (may differ from the build pin)."""
+    try:
+        tools = load_manifest().get('tools', {})
+        for key in ('iloader_runtime', 'iloader'):
+            version = str(tools.get(key, {}).get('version') or '').strip()
+            if version:
+                return version
+    except Exception:
+        pass
+    return LOADER_VERSION
+
+
 def compact_package():
     return (package_root() / '小更新使用说明.txt').is_file()
+
+
+_worker_lock = threading.Lock()
+_worker_count = 0
+_restore_gc = False
+
+
+def start_worker(target):
+    """Keep cyclic GC off until the last worker leaves, including overlapping jobs.
+
+    Tcl finalizers must not run on the worker. The setting is global, so a
+    per-thread snapshot would re-enable collection while a second worker runs.
+    """
+    def guarded():
+        global _worker_count, _restore_gc
+        with _worker_lock:
+            if not _worker_count:
+                _restore_gc = gc.isenabled()
+                gc.disable()
+            _worker_count += 1
+        try:
+            return target()
+        finally:
+            with _worker_lock:
+                _worker_count -= 1
+                if not _worker_count and _restore_gc:
+                    gc.enable()
+    worker = threading.Thread(target=guarded, daemon=True)
+    worker.start()
+    return worker
+
+
+def main_thread_collect():
+    """Run a garbage collection on the main/Tk thread (safe for tkinter finalizers)."""
+    try:gc.collect()
+    except Exception:pass
 
 
 def locate_game_files(folder):
@@ -66,10 +134,12 @@ def locate_game_files(folder):
 
 def atomic_json(path, value):
     path = Path(path)
-    temp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    # Keep staging names short even below a per-device directory on Windows.
+    temp = path.with_name('.' + uuid.uuid4().hex[:16] + '.tmp')
     path.parent.mkdir(parents=True, exist_ok=True)
+    stream = temp.open('x', encoding='utf-8', newline='\n')
     try:
-        with temp.open('x', encoding='utf-8', newline='\n') as stream:
+        with stream:
             json.dump(value, stream, ensure_ascii=False, indent=2)
             stream.flush()
             os.fsync(stream.fileno())

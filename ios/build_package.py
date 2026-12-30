@@ -1,4 +1,7 @@
-"""Build both 0.4.3 Windows packages from allowlisted, pinned offline inputs."""
+"""Build both 0.4.4 Windows packages from allowlisted, pinned offline inputs.
+
+Release script (original: 卟啉君). iLoader pins updated to 2.4.8 by 王八、寒枭.
+"""
 
 import hashlib
 import json
@@ -15,11 +18,10 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent
 RELEASE_ROOT = ROOT / 'local-build'
-OLD = RELEASE_ROOT / 'Crow-iOS-All-in-One-0.3.0'
-VERSION = '0.4.3'
-BUILD = RELEASE_ROOT / 'crow-0.4.3-player-build'
-DELIVER = RELEASE_ROOT / 'iOS-0.4.3-玩家下载'
-RECOVERED = RELEASE_ROOT / 'crow-0.4.3-guides-build' / 'archived-bases'
+VERSION = '0.4.4'
+BUILD = RELEASE_ROOT / f'crow-{VERSION}-player-build'
+DELIVER = RELEASE_ROOT / f'iOS-{VERSION}-玩家下载'
+INPUTS = RELEASE_ROOT / 'inputs.json'
 DIST = BUILD / 'dist' / 'Crow-iOS-Installer'
 OUT = BUILD / f'Crow-iOS-All-in-One-{VERSION}'
 ARCHIVE = DELIVER / f'Crow-iOS-Installer-{VERSION}-All-in-One-Windows-x64.zip'
@@ -39,6 +41,7 @@ BASES = (
     ('crow-0.4.1-diagnostics-build', '0.4.1', 'a751c1f07280b95b08e0ff5aa1f9c1a9cdcc3dd221a445a6a2d9bf1268d7bced'),
     ('crow-0.4.1-diagnostics-final-build', '0.4.1', '18bcc2366270d067b796c61c0d7aba3cb501748cbca4b95ef5d529923a67dde7'),
     ('crow-0.4.2-external-signing-build', '0.4.2', '1b92ec7b742bd3de0da756dba6e7ad84c9c599f4b67fc988eba69aadd6c17e44'),
+    ('crow-0.4.3-player-build', '0.4.3', '6b1961bf20ff2ce643e3a9251618c27be942df8396916cdb1f2e2c8fa6e8d8dd'),
 )
 OLD_INDEX_SHA = 'e64f89b643f533b39b234bb480540f117ebd4ce0404b55430b49d4d8afe37ef3'
 BLOCK_SIZE = 4 * 1024**2
@@ -47,23 +50,27 @@ SOURCE = (
     'friendly_errors.py', 'diagnostics.py', 'tests.py', 'guide_tests.py', 'review_regressions.py',
     'manifest.json', 'platform-files.json', 'CrowStart.cs', 'CrowStart.manifest',
     'build_package.py', 'onboarding.py', 'update_tests.py', 'requirements.txt', 'LICENSE', 'THIRD_PARTY_NOTICES.txt',
+    'updater.py', 'repair_tests.py', 'verify_043.py',
 )
-REVIEWED = {
-    'guided.py', 'workflow.py', 'platform_tools.py', 'manifest.json', 'core.py', 'device.py',
-    'guide_tests.py', 'diagnostics.py', 'build_package.py', '从这里开始.txt', 'iLoader-PROVENANCE.json',
-    'onboarding.py', 'update_tests.py', '小更新使用说明.txt', 'CrowStart.cs', 'THIRD_PARTY_NOTICES.txt',
+REVIEWED = set(SOURCE) | {
+    '从这里开始.txt', 'iLoader-PROVENANCE.json', '小更新使用说明.txt', '使用说明.txt',
+    'docs/SMC-Save-Bridge-offline.html', 'hooks/hook-workflow.py',
 }
+# Documents the release must ship next to the wizard. The save-bridge page is an
+# offline converter by 卟啉君 and is copied as-is (never re-authored here).
+DELIVERED_DOCS = ('从这里开始.txt', '使用说明.txt', '小更新使用说明.txt')
+SAVE_BRIDGE_NAME = 'SMC-Save-Bridge-offline.html'
 LOADER_REPLACEMENTS = {
     'tools/iloader-windows-x64.exe': (
-        ROOT / 'upstream-v2.4.5-setup.exe',
-        6272185, '5aa357186a9dee86d3e52e876f38e1d33fd1f17add33aa4780129abdc221e833',
+        ROOT / 'upstream-v2.4.8-setup.exe',
+        6587796, '86ecaf74112a3bc210c49b129a01978edc20e93dc00f2e28081bc8cc3346ecb6',
     ),
     'tools/iloader-runtime-windows-x64.exe': (
         ROOT / 'runtime-verified' / 'iloader.exe',
-        25065984, 'd08776b9175cc4efcb90f03f3e33e0a72c5aea9a3c22c27477ed1f151b642448',
+        26146816, '42bc14e7d2c7bb8d7d3c8bf7af016e4f88f82ee8e0ffde997ad0c72dd6e781d2',
     ),
     'licenses/iloader-MIT.txt': (
-        ROOT / 'upstream-v2.4.5-LICENSE.txt',
+        ROOT / 'upstream-v2.4.8-LICENSE.txt',
         1063, 'c6e929e3490b6475e382b4f74aaddd068deb3bf27cca2109821591e692dfcb3b',
     ),
 }
@@ -184,7 +191,7 @@ def freeze():
                '--add-data', str(ROOT / 'manifest.json') + os.pathsep + '.',
                '--add-data', str(ROOT / 'platform-files.json') + os.pathsep + '.',
                '--hidden-import', 'guide_tests', '--hidden-import', 'tests', '--hidden-import', 'update_tests',
-               '--collect-data', 'pymobiledevice3', '--collect-data', 'certifi']
+               '--hidden-import', 'repair_tests', '--collect-data', 'pymobiledevice3', '--collect-data', 'certifi']
     for excluded in ('IPython', 'av', 'fastapi', 'uvicorn', 'matplotlib', 'pandas', 'scipy',
                      'pytest', 'notebook'):
         command.extend(('--exclude-module', excluded))
@@ -206,8 +213,25 @@ def hash_tree(root):
     return {path.relative_to(root).as_posix(): sha(path) for path in sorted(root.rglob('*')) if path.is_file()}
 
 
+def offline_inputs():
+    # Private configuration may locate existing inputs on other local disks.
+    # It cannot change expected lengths, hashes, archive names or destinations.
+    overrides = read_json(INPUTS, 16384) if INPUTS.is_file() else {}
+    require(isinstance(overrides, dict) and set(overrides) <= {'library', *LOADER_REPLACEMENTS}, 'INPUT_KEYS')
+    paths = {}
+    for name, value in overrides.items():
+        require(isinstance(value, str) and 0 < len(value) <= 1024, 'INPUT_VALUE')
+        path = Path(value)
+        require(path.is_absolute() and not path.drive.startswith('\\\\') and '..' not in path.parts,
+                'INPUT_PATH')
+        paths[name] = path
+    return paths
+
+
 def public_index():
-    old_index_path = OLD / 'FILE_SHA256.json'
+    paths = offline_inputs()
+    old_root = paths.get('library', RELEASE_ROOT) / 'Crow-iOS-All-in-One-0.3.0'
+    old_index_path = old_root / 'FILE_SHA256.json'
     require(sha(old_index_path) == OLD_INDEX_SHA, 'OLD_INDEX_HASH')
     old_index = read_json(old_index_path)
     pairs = {}
@@ -216,8 +240,10 @@ def public_index():
             require(Path(name).as_posix() == name and '..' not in name.split('/') and ':' not in name,
                     'OLD_PATH')
             if name not in LOADER_REPLACEMENTS and name not in {'docs/从这里开始.txt','docs/LocalDevVPN-AppStore.url'}:
-                pairs[name] = (OLD / name, None, digest)
-    return {**pairs, **LOADER_REPLACEMENTS}
+                pairs[name] = (old_root / name, None, digest)
+    for name, (source, size, digest) in LOADER_REPLACEMENTS.items():
+        pairs[name] = (paths.get(name, source), size, digest)
+    return pairs
 
 
 def stage_public_payload():
@@ -322,17 +348,23 @@ def release():
     REPORTS.mkdir()
     shutil.copytree(DIST / '_internal', OUT / '_internal')
     shutil.copy2(DIST / 'Crow-iOS-Installer.exe', OUT / 'Crow-iOS-Installer.exe')
+    pins = review['reviewed_file_sha256']
+    require(set(frozen['inputs']) == set(pins), 'UNREVIEWED_INPUT')
     (OUT / 'source').mkdir()
     for name in SOURCE:
-        shutil.copy2(ROOT / name, OUT / 'source' / name)
-    shutil.copytree(ROOT / 'hooks', OUT / 'source' / 'hooks', ignore=shutil.ignore_patterns('__pycache__'))
+        copy_pinned(ROOT / name, OUT / 'source' / name, pins[name])
+    for name in ('hooks/hook-workflow.py',):
+        copy_pinned(ROOT / name, OUT / 'source' / name, pins[name])
     for name in ('LICENSE', 'THIRD_PARTY_NOTICES.txt'):
-        shutil.copy2(ROOT / name, OUT / name)
-    copy_pinned(ROOT / '从这里开始.txt', OUT / 'docs' / '从这里开始.txt',
-                review['reviewed_file_sha256']['从这里开始.txt'])
+        copy_pinned(ROOT / name, OUT / name, pins[name])
+    for name in DELIVERED_DOCS:
+        copy_pinned(ROOT / name, OUT / 'docs' / name, pins[name])
+    bridge = 'docs/' + SAVE_BRIDGE_NAME
+    copy_pinned(ROOT / bridge, OUT / bridge, pins[bridge])
     with (OUT / 'docs' / '全能签与账号指南.txt').open('x', encoding='utf-8-sig') as manual:
         manual.write(onboarding.manual_text())
-    shutil.copy2(ROOT / 'iLoader-PROVENANCE.json', OUT / 'sources' / 'iLoader-PROVENANCE.json')
+    provenance = 'iLoader-PROVENANCE.json'
+    copy_pinned(ROOT / provenance, OUT / 'sources' / provenance, pins[provenance])
 
     hashes = hash_tree(OUT)
     require(not any(private_path(name) for name in hashes), 'PRIVATE_MEMBER')
@@ -348,7 +380,8 @@ def release():
     write_json(manifest_path, {name: digest for name, digest in hashes.items() if not name.startswith('game-files/')})
     native = check_launcher(manifest_path)
     selftest = program_check(['--self-test'], 'frozen-tests.json')
-    require(selftest['passed'] >= 86 and selftest['failures'] == 0 and selftest['official_installer_executions'] == 0, 'SELFTEST_REPORT')
+    require(selftest['passed'] >= 130 and selftest['failures'] == 0 and selftest['network_operations'] == 0
+            and selftest['actual_device_operations'] == 0 and selftest['official_installer_executions'] == 0, 'SELFTEST_REPORT')
     tools, ui = verify_edition(OUT, REPORTS, OUT)
     components = program_check(['--inspect-components'], 'component-detection.json')
     local = program_check(['--audit-files', str(OUT / 'game-files')], 'local-guard.json', timeout=180)
@@ -364,7 +397,7 @@ def release():
         'same_vendor_binaries_as_0.3.0_with_recorded_valid_signatures': signatures,
         'independent_review': review,
         'full_device_installation': 'NOT_PERFORMED',
-        'prior_iPhone_session': 'iLoader 2.4.1 and bundled SideStore tested, game installed and refreshed after USB unplug',
+        'physical_device_account_switch': 'NOT_PERFORMED',
         'phone_refresh_guide_requires_existing_LocalDevVPN': True,
         'pc_renewal_confirms_account_and_app_not_signature_expiry': True,
         'accounts_pairing_or_backup_files_packaged': False,
@@ -392,7 +425,7 @@ def release():
 def verify_edition(directory, reports, base):
     options = {'directory': directory, 'reports': reports}
     tools = program_check(['--inspect-tools', str(base)], 'tools.json', **options)
-    require(tools['loader_version'] == '2.4.5' and tools['compact'] is (directory == UPDATE)
+    require(tools['loader_version'] == '2.4.8' and tools['compact'] is (directory == UPDATE)
             and tools['tools']['iloader_runtime'] == 'iloader-runtime-windows-x64.exe'
             and tools['offline_help_matches_ui'] is True and tools['device_operations'] == 0
             and len(tools['components']) == 3, 'TOOL_REPORT')
@@ -404,14 +437,17 @@ def verify_edition(directory, reports, base):
 
 def old_bases(expected):
     pairs = {}
+    library = offline_inputs().get('library', RELEASE_ROOT)
+    recovered = library / 'crow-0.4.3-guides-build' / 'archived-bases'
     for directory, version, pin in BASES:
-        base = RECOVERED / directory / ('Crow-iOS-All-in-One-' + version)
+        parent = library if version == '0.4.3' else recovered
+        base = parent / directory / ('Crow-iOS-All-in-One-' + version)
         index = base / 'FILE_SHA256.json'
         require(sha(index) == pin, 'BASE_INDEX')
         old = read_json(index)
         require(all(old.get(name) == digest and (base / name).is_file()
                     and (base / name).stat().st_size == (OUT / name).stat().st_size
-                    for name, digest in expected.items()), 'BASE_COMPATIBILITY')
+                    and sha(base / name) == digest for name, digest in expected.items()), 'BASE_COMPATIBILITY')
         pairs[directory] = base
     return pairs
 
@@ -457,8 +493,8 @@ def update():
     write_json(UPDATE / 'VALIDATION.json', {
         'edition': 'update', 'version': VERSION, 'independent_review': review, 'native_launcher': native,
         'frozen_tests': test, 'tool_check': tools, 'window_layout': ui,
-        'old_indexes_matching_game_files_and_component_pins': list(bases),
-        'local_file_and_component_hash_audit_on_0.4.2': audit,
+        'verified_game_files_and_component_pins': list(bases),
+        'local_file_and_component_hash_audit_on_0.4.3': audit,
         'full_device_installation': 'NOT_PERFORMED', 'accounts_pairing_or_backup_files_packaged': False})
     for name in ('启动安装向导.exe', 'VALIDATION.json'):
         hashes[name] = sha(UPDATE / name)

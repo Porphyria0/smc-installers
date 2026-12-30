@@ -39,12 +39,12 @@ internal sealed class HubForm : Form
     private static readonly string[] InstallDetails = {
         "Steam 已入库并安装后，运行一键安装器完成检查或修复。\r\n7z 解压密码 卟啉君。解压后可把 EXE 再导入本中心。\r\nSteam 未入库可看 Nightfall。它仍从作者的 GitHub 源下载，完整匹配未验证。",
         "同一份 v4.0 APK 适用于安卓手机和 MuMu。手机打开 APK 安装，MuMu 用侧边栏「安装 APK」。\r\n进 Setup → Tools → Advanced tools → Import downloaded game files。从设备名称打开内部存储里的 Download 目录选择资源 ZIP。",
-        "首次安装选 0.4.3 完整包。已有 0.4.0、0.4.1 或 0.4.2 的完整解压目录，可选小更新。\r\n导入 ZIP 后，点对应版本的「解压并打开」。每次都会新建文件夹。\r\n小更新打开后点「选择完整版目录」，选旧版根目录或游戏文件夹（game-files）。保留旧目录。",
+        "首次安装选 " + HubCore.IOSVersion + " 完整包。已解压 0.4.0 至 0.4.3 完整包，可用小更新。\r\n导入 ZIP 后，点对应版本的「解压并打开」。每次都会新建文件夹。\r\n新版小更新点「选择游戏目录」，选旧版根目录或游戏文件夹（game-files）。保留旧目录。",
     };
     private static readonly string[] AccountDetails = {
         "Steam 路线从游戏正常登录。Nightfall 玩家可在启动器 Accounts 导出或导入账号 ZIP。",
         "在手机或 MuMu 打开 CROWS Setup。点「备份账号」并从文件选择器的设备名称进入内部存储，把 JSON 存在 Documents。恢复时点「导入账号备份」并选中同一份 JSON。",
-        "用 USB 接入同一台设备。在 iOS 向导备份原账号，打开「账号备份位置」找到 JSON。恢复时先退出游戏，在 Apple Devices / iTunes 的文件共享中选择原游戏和同一应用标识，再导入原账号文件。",
+        "先彻底退出游戏，用数据线连接并解锁原设备。在苹果向导首页点「备份 / 切换账号」，选原游戏，先导出当前账号。导入前核对应用标识。若切换中断，保持游戏关闭，连回原设备并点「核对上次切换」。",
     };
     private static readonly string[] NewDetails = {
         "从 Steam 按游戏正常流程登录。Nightfall 玩家在启动器 Accounts 选择 New Account，确认已保留旧账号 ZIP 后，再进入游戏完成创建。",
@@ -218,7 +218,7 @@ internal sealed class HubForm : Form
     private void ShowIOS(TableLayoutPanel panel)
     {
         AddText(panel, InstallDetails[2], 117);
-        AddActions(panel, MakeButton("打开 0.4.3 下载帖", () => HubCore.OpenUri(HubCore.IOSDownload), 190),
+        AddActions(panel, MakeButton("打开下载汇总", () => HubCore.OpenUri(HubCore.IOSDownload), 190),
             MakeButton("导入本地包", ImportFiles, 166, true));
         var selected = HubCore.Packages.Where(p => p.Route == "iOS" && imports.ContainsKey(p)).ToList();
         AddText(panel, selected.Count == 0 ? "可同时导入多个版本。校验通过后，这里会显示对应的操作。" :
@@ -301,7 +301,7 @@ internal sealed class HubForm : Form
 
     private void ShowUSBRenewal()
     {
-        Error("签名到期前用 USB 连接原设备。在 iOS 向导点「开始自动检查」，确认是原来的游戏。\r\n\r\n向导先备份账号并复制随包 IPA 的路径。在 iLoader 用原签名 Apple 账户导入同一份 IPA，保持原应用标识。安装成功后回向导核对，再在设备上打开游戏检查角色与资源。\r\n\r\n此路线完成后可跳过 SideStore 的续签配置。");
+        Error("签名到期前用数据线连接原设备。打开苹果向导，点「只配置续签」，再点「电脑续签」。选原游戏，先备份账号。\r\n\r\n在 iLoader 用原苹果账户导入同一份游戏安装包（IPA），保留原应用标识。若要求卸载旧游戏，请取消。安装成功后回向导核对，再在设备上打开游戏检查角色和资源。\r\n\r\n全能签安装的游戏请回全能签续签。");
     }
     private string PickDestination(string package)
     {
@@ -326,9 +326,12 @@ internal sealed class HubForm : Form
                 if (process == null || await Task.Run(() => { process.WaitForExit(); return process.ExitCode; }) != 0)
                     throw new InvalidOperationException("启动检查未通过。请按向导提示检查解压目录和所需组件。");
             }
-            status.Text = package.ArchiveRoot == HubCore.IOSUpdateRoot
-                ? "已启动 0.4.3 小更新。安装时请在向导中点「选择完整版目录」。"
-                : "已启动 " + package.Name + " 的安装向导。";
+            if (package.ArchiveRoot == HubCore.IOSUpdateRoot)
+                status.Text = "已启动 " + package.Name + "。在向导中点「选择游戏目录」。";
+            else if (package.ArchiveRoot == HubCore.PreviousUpdateRoot)
+                status.Text = "已启动 " + package.Name + "。在向导中点「选择完整版目录」。";
+            else
+                status.Text = "已启动 " + package.Name + " 的安装向导。";
         }
         catch (Exception error) { status.Text = "未能打开 " + package.Name; Error(error.Message); }
         finally { busy = false; }

@@ -34,9 +34,8 @@ def smoke():
 
 
 def suites():
-    import tests,guide_tests,review_regressions,update_tests
-    suite=unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for c in (
-        tests.OfflineTests,guide_tests.GuideTests,review_regressions.ReviewRegressions,update_tests.UpdateTests))
+    import guide_tests
+    suite = guide_tests.offline_suite()
     class Results(unittest.TestResult):
         def _exc_info_to_string(self,err,test):
             lines=[]
@@ -48,14 +47,17 @@ def suites():
                 tb=tb.tb_next
             return {'kind':err[0].__name__[:48],'frames':lines[-5:]}
     res=Results()
-    suite.run(res)
-    return {'passed':res.wasSuccessful() and res.testsRun>=86 and not res.skipped,'run':res.testsRun,
+    with guide_tests.offline_guard():
+        suite.run(res)
+    return {'passed':res.wasSuccessful() and res.testsRun>=173 and not res.skipped,'run':res.testsRun,
             'skipped':len(res.skipped),'issues':[[t.id()[:150],info] for t,info in (res.errors+res.failures)[:18]]}
 
 
 def layout():
     from update_tests import check_layout
-    return check_layout()
+    from guide_tests import offline_guard
+    with offline_guard():
+        return check_layout()
 
 
 def usb():
