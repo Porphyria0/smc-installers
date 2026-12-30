@@ -27,7 +27,7 @@ BLOCK = 4 * 1024**2
 MAX32 = 0xFFFFFFFF
 GAME_PREFIX = 'com.netease.g93na'
 STORE_PREFIX = 'com.SideStore.SideStore'
-VERSION = '0.4.3'
+VERSION = '0.4.4'
 LOADER_VERSION = '2.4.8'
 ORIGINAL_AUTHOR = '卟啉君'
 MODIFIERS = '王八、寒枭'
@@ -37,8 +37,7 @@ GAME_IPA = 'SMC-Crow-Offline-SideStore.ipa'
 # One canonical Apple ID login hint, reused by the first-run intro, the sign page,
 # the diagnostics window and the offline guides so they can never disagree.
 # It keeps the concrete error first and separates the four possible causes.
-LOGIN_HINT_SHORT = ('如果 Apple ID 登录报错，先记下具体报错文字和错误码（账户、网络、'
-                    'Apple 服务或 iLoader 版本原因不同），再看「安装诊断」对号入座。')
+LOGIN_HINT_SHORT = 'Apple ID 登录报错时，记下错误码，点「安装诊断」查看原因。'
 LOGIN_HINT_FULL = (
     '如果 Apple ID 登录报错，先记下具体报错文字和错误码，再按下面区分原因：\n'
     '· 账户问题（密码不符、账号被锁、验证码收不到）：改用原 Apple 账户在可信设备上重试，'
@@ -75,7 +74,7 @@ def current_loader_version():
     """iLoader version currently installed in tools/ (may differ from the build pin)."""
     try:
         tools = load_manifest().get('tools', {})
-        for key in ('iloader', 'iloader_runtime'):
+        for key in ('iloader_runtime', 'iloader'):
             version = str(tools.get(key, {}).get('version') or '').strip()
             if version:
                 return version
@@ -88,20 +87,34 @@ def compact_package():
     return (package_root() / '小更新使用说明.txt').is_file()
 
 
-def start_worker(target):
-    """Run target() on a daemon worker thread with cyclic GC disabled.
+_worker_lock = threading.Lock()
+_worker_count = 0
+_restore_gc = False
 
-    tkinter Variable.__del__ calls into Tcl; if such a finalizer happens to run
-    on a worker thread while the main thread is inside the Tk event loop, both
-    threads deadlock. Keeping collection off the worker threads avoids that."""
+
+def start_worker(target):
+    """Keep cyclic GC off until the last worker leaves, including overlapping jobs.
+
+    Tcl finalizers must not run on the worker. The setting is global, so a
+    per-thread snapshot would re-enable collection while a second worker runs.
+    """
     def guarded():
-        enabled=gc.isenabled()
-        gc.disable()
+        global _worker_count, _restore_gc
+        with _worker_lock:
+            if not _worker_count:
+                _restore_gc = gc.isenabled()
+                gc.disable()
+            _worker_count += 1
         try:
             return target()
         finally:
-            if enabled:gc.enable()
-    threading.Thread(target=guarded,daemon=True).start()
+            with _worker_lock:
+                _worker_count -= 1
+                if not _worker_count and _restore_gc:
+                    gc.enable()
+    worker = threading.Thread(target=guarded, daemon=True)
+    worker.start()
+    return worker
 
 
 def main_thread_collect():
@@ -121,10 +134,12 @@ def locate_game_files(folder):
 
 def atomic_json(path, value):
     path = Path(path)
-    temp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    # Keep staging names short even below a per-device directory on Windows.
+    temp = path.with_name('.' + uuid.uuid4().hex[:16] + '.tmp')
     path.parent.mkdir(parents=True, exist_ok=True)
+    stream = temp.open('x', encoding='utf-8', newline='\n')
     try:
-        with temp.open('x', encoding='utf-8', newline='\n') as stream:
+        with stream:
             json.dump(value, stream, ensure_ascii=False, indent=2)
             stream.flush()
             os.fsync(stream.fileno())

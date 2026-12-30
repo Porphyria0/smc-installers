@@ -1,4 +1,4 @@
-"""Offline tests of the release guide and the two 0.4.3 package layouts."""
+"""Offline tests of the release guide and the two 0.4.4 package layouts."""
 import asyncio
 from contextlib import asynccontextmanager, contextmanager
 import hashlib
@@ -108,7 +108,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_manifest_and_instructions_agree(self):
         manifest=core.load_manifest()
-        self.assertEqual((core.VERSION,core.LOADER_VERSION),('0.4.3','2.4.8'))
+        self.assertEqual((core.VERSION,core.LOADER_VERSION),('0.4.4','2.4.8'))
         self.assertTrue(onboarding.compatible(sample(),manifest))
         self.assertEqual(manifest['compatible']['name'],core.GAME_IPA)
         for key in ('iloader','iloader_runtime'):
@@ -307,6 +307,9 @@ class UpdateTests(unittest.TestCase):
         name, ram_gb, chip, ram_text = device.lookup_model('iPad16,5', 2 * 1024 ** 4)
         self.assertEqual(ram_gb, 16)
         self.assertIn('16 GB', ram_text)
+        for raw in (10**12, 970 * 10**9, 1024 ** 4):
+            self.assertEqual(device.lookup_model('iPad16,6', raw)[1], 16)
+        self.assertIsNone(device.lookup_model('iPad16,5', 700 * 10**9)[1])
         # capacity unknown -> report the range, never a single guess
         name, ram_gb, chip, ram_text = device.lookup_model('iPad16,5', None)
         self.assertIsNone(ram_gb)
@@ -331,6 +334,7 @@ class UpdateTests(unittest.TestCase):
         info2 = dict(info, free_bytes=None)
         report2 = device.evaluate_device(info2, manifest)
         self.assertEqual(report2['storage']['level'], 'unknown')
+        self.assertIsNone(report2['storage']['free_bytes'])
         self.assertEqual(report2['storage']['short'], '空间未知')
         storage_row2 = [c for c in report2['checks'] if c['key'] == 'storage'][0]
         self.assertEqual(storage_row2['level'], 'unknown')
@@ -571,12 +575,12 @@ class UpdateTests(unittest.TestCase):
             context = core.Context(root, manifest={}); context.backup_directory = private
             context.journal = private / 'device.json'
             app = FakeAfc(); app.files['/Documents/smc_login.json'] = old
-            original = app.rename
-            async def failing(source, target):
+            original = app.link
+            async def failing(source, target, type_):
                 if target == '/Documents/smc_login.json' and '.import-' in source:
                     raise OSError('synthetic replace failure')
-                return await original(source, target)
-            app.rename = failing
+                return await original(source, target, type_)
+            app.link = failing
             with self.assertRaises(core.SetupError) as caught:
                 asyncio.run(device.apply_account_switch(context, 'A', core.GAME_PREFIX, app, new))
             # the report must describe the real device state after the restore,
@@ -649,17 +653,17 @@ class UpdateChannelTests(unittest.TestCase):
 
     def test_check_app_update_finds_update_zip(self):
         payload = {
-            'tag_name': 'v0.4.4', 'body': 'ui', 'html_url': 'https://x', 'published_at': '',
+            'tag_name': 'v0.4.5', 'body': 'ui', 'html_url': 'https://x', 'published_at': '',
             'assets': [
                 {'name': 'notes.txt', 'size': 1, 'browser_download_url': 'https://x/n', 'url': '', 'digest': ''},
-                {'name': 'Crow-iOS-update-0.4.4.zip', 'size': 99, 'browser_download_url': 'https://x/u.zip',
+                {'name': 'Crow-iOS-update-0.4.5.zip', 'size': 99, 'browser_download_url': 'https://x/u.zip',
                  'url': '', 'digest': 'sha256:' + 'c' * 64},
             ],
         }
         with patch.object(updater, '_request_json', return_value=payload):
             info = updater.check_app_update()
         self.assertTrue(info['available'])
-        self.assertEqual(info['bundle']['name'], 'Crow-iOS-update-0.4.4.zip')
+        self.assertEqual(info['bundle']['name'], 'Crow-iOS-update-0.4.5.zip')
 
     def test_check_app_update_requires_bundle(self):
         payload = {'tag_name': 'v0.4.4', 'body': '', 'html_url': '', 'published_at': '',
@@ -679,147 +683,76 @@ class UpdateChannelTests(unittest.TestCase):
         self.assertFalse(result['iloader']['available'])
         self.assertTrue(result['errors'])
 
-    def test_apply_iloader_update_replaces_tools_and_manifest(self):
+    def test_direct_update_calls_never_touch_local_files(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            tools = root / 'tools'
-            tools.mkdir(parents=True)
-            (tools / updater.ILOADER_SETUP_NAME).write_bytes(b'old-setup')
-            (tools / updater.ILOADER_RUNTIME_NAME).write_bytes(b'old-runtime')
-            manifest = root / 'manifest.json'
-            manifest.write_text(json.dumps({'tools': {'iloader': {'version': '2.4.8', 'name': updater.ILOADER_SETUP_NAME}}}), encoding='utf-8')
-            # resource_root() points at the frozen bundle; make it see the same manifest
-            staging = root / 'staging'
-            staging.mkdir()
-            setup_bytes = b'new-setup-bytes'
-            runtime_bytes = b'new-runtime-bytes'
-            info = {
-                'ready': True, 'latest': '2.4.9',
-                'setup': {'url': 'https://x/setup.exe', 'size': len(setup_bytes), 'digest': 'sha256:' + hashlib.sha256(setup_bytes).hexdigest()},
-                'msi': {'url': 'https://x/p.msi', 'size': 0, 'digest': ''},
-            }
-            def fake_download(url, dest, **kwargs):
-                dest = Path(dest)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                payload = setup_bytes if url.endswith('.exe') else b'msi-bytes'
-                dest.write_bytes(payload)
-                return {'path': str(dest), 'bytes': len(payload), 'sha256': hashlib.sha256(payload).hexdigest()}
-            with patch.object(core, 'package_root', return_value=root), \
-                 patch.object(core, 'resource_root', return_value=root), \
-                 patch.object(updater, '_download', side_effect=fake_download), \
-                 patch.object(updater, '_extract_iloader_runtime', return_value=None), \
-                 patch.object(updater, 'verify_native_launcher',
-                              return_value=(True, {'status': 'READY'})):
-                # no runtime extract: only the setup is replaced
-                summary = updater.apply_iloader_update(info, log=lambda _t: None)
-            self.assertEqual(summary['version'], '2.4.9')
-            self.assertIn(updater.ILOADER_SETUP_NAME, summary['replaced'])
-            self.assertEqual((tools / updater.ILOADER_SETUP_NAME).read_bytes(), setup_bytes)
-            self.assertEqual((tools / updater.ILOADER_RUNTIME_NAME).read_bytes(), b'old-runtime')
-            self.assertFalse(summary['runtime_updated'])
-            data = json.loads(manifest.read_text(encoding='utf-8'))
-            self.assertEqual(data['tools']['iloader']['version'], '2.4.9')
+            (root / 'tools').mkdir()
+            names = ['Crow-iOS-Installer.exe', '启动安装向导.exe', 'tools/iloader-windows-x64.exe',
+                     'tools/iloader-runtime-windows-x64.exe', 'manifest.json']
+            for name in names:
+                (root / name).write_bytes(b'original')
+            asset = {'url': 'https://example.invalid/release', 'name': 'Crow-iOS-update.zip',
+                     'size': 10, 'digest': 'sha256:' + 'a' * 64}
+            with patch.object(core, 'package_root', return_value=root), isolated_no_device():
+                for fn in (updater.apply_app_update, updater.apply_iloader_update):
+                    with self.assertRaisesRegex(updater.UpdateError, '只查询版本'):
+                        fn({'latest': '9.0.0', 'bundle': asset, 'setup': asset, 'msi': asset})
+            self.assertFalse((root / 'updates').exists())
+            for name in names:
+                self.assertEqual((root / name).read_bytes(), b'original')
 
-    def test_iloader_update_requires_trusted_digest(self):
-        info = {'ready': False, 'latest': '2.4.9', 'setup': {'url': 'https://x/s.exe', 'size': 5, 'digest': ''},
-                'msi': None}
-        with self.assertRaisesRegex(core.SetupError, 'SHA-256'):
-            updater.apply_iloader_update(info, log=lambda _t: None)
-        info2 = {'ready': True, 'latest': '2.4.9', 'setup': {'url': 'https://x/s.exe', 'size': 5, 'digest': ''},
-                 'msi': None}
-        with self.assertRaisesRegex(core.SetupError, 'SHA-256'):
-            updater.apply_iloader_update(info2, log=lambda _t: None)
+    def test_untrusted_data_never_controls_release_link(self):
+        payload = {'tag_name': 'v9.0.1', 'html_url': 'https://example.invalid/path', 'assets': []}
+        with patch.object(updater, '_request_json', return_value=payload):
+            info = updater.check_all_updates()
+        self.assertFalse(updater.AUTO_APPLY_ENABLED)
+        for key, repo in (('app', 'Porphyria0/smc-installers'), ('iloader', 'nab138/iloader')):
+            self.assertEqual(info[key]['release_url'], f'https://github.com/{repo}/releases')
 
-    def test_iloader_update_rolls_back_when_native_check_fails(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            tools = root / 'tools'; tools.mkdir(parents=True)
-            (tools / updater.ILOADER_SETUP_NAME).write_bytes(b'old-setup')
-            payload = b'new-setup-bytes'
-            info = {'ready': True, 'latest': '2.4.9', 'release_url': 'https://x',
-                    'setup': {'url': 'https://x/s.exe', 'size': len(payload),
-                              'digest': 'sha256:' + hashlib.sha256(payload).hexdigest()},
-                    'msi': None}
-            def fake_download(url, dest, **kwargs):
-                dest = Path(dest); dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(payload)
-                return {'path': str(dest), 'bytes': len(payload), 'sha256': hashlib.sha256(payload).hexdigest()}
-            with patch.object(core, 'package_root', return_value=root), \
-                 patch.object(core, 'resource_root', return_value=root), \
-                 patch.object(updater, '_download', side_effect=fake_download), \
-                 patch.object(updater, 'verify_native_launcher',
-                              return_value=(False, {'status': 'DAMAGED'})):
-                with self.assertRaisesRegex(core.SetupError, '原生校验'):
-                    updater.apply_iloader_update(info, log=lambda _t: None)
-            # the old tools are back and nothing claims success
-            self.assertEqual((tools / updater.ILOADER_SETUP_NAME).read_bytes(), b'old-setup')
+    def test_metadata_must_include_sha256_and_size(self):
+        for raw in ('foo:' + '0'*64, 'sha256:short', '', 'sha256:'+'g'*64):
+            self.assertFalse(updater._asset_ready({'url': 'https://example.invalid', 'size': 1, 'digest': raw}))
+        self.assertFalse(updater._asset_ready({'url': 'https://example.invalid', 'size': 0,
+                                                'digest': 'sha256:'+'0'*64}))
 
-    def test_apply_app_update_replaces_package_and_keeps_game_files(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            (root / 'game-files').mkdir()
-            (root / 'game-files' / 'SMC-Crow-Offline-SideStore.ipa').write_bytes(b'game')
-            (root / 'Crow-iOS-Installer.exe').write_bytes(b'old-exe')
-            (root / '启动安装向导.exe').write_bytes(b'old-launcher')
-            (root / 'docs').mkdir()
-            (root / 'docs' / '从这里开始.txt').write_text('old', encoding='utf-8')
-            # build a fake update zip that ships the launcher too
-            import io
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, 'w') as zf:
-                zf.writestr('update.json', json.dumps({'replace': ['Crow-iOS-Installer.exe', 'docs']}))
-                zf.writestr('Crow-iOS-Installer.exe', b'new-exe')
-                zf.writestr(updater.LAUNCHER_NAME, b'new-launcher')
-                zf.writestr('docs/从这里开始.txt', 'new')
-                zf.writestr('game-files/SMC-Crow-Offline-SideStore.ipa', b'EVIL')
-            payload = buf.getvalue()
-            asset = {'name': 'Crow-iOS-update-0.4.4.zip', 'size': len(payload),
-                     'url': 'https://x/u.zip', 'digest': 'sha256:' + hashlib.sha256(payload).hexdigest()}
-            info = {'kind': 'app', 'latest': '0.4.4', 'bundle': asset}
-            def fake_download(url, dest, **kw):
-                dest = Path(dest); dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(payload)
-                return {'path': str(dest), 'bytes': len(payload), 'sha256': hashlib.sha256(payload).hexdigest()}
-            with patch.object(core, 'package_root', return_value=root), \
-                 patch.object(updater, '_download', side_effect=fake_download), \
-                 patch.object(updater, 'verify_native_launcher',
-                              return_value=(True, {'status': 'READY'})):
-                summary = updater.apply_app_update(info, log=lambda _t: None)
-            self.assertTrue(summary['restart_required'])
-            self.assertEqual((root / 'Crow-iOS-Installer.exe').read_bytes(), b'new-exe')
-            self.assertEqual((root / updater.LAUNCHER_NAME).read_bytes(), b'new-launcher')
-            self.assertEqual((root / 'docs' / '从这里开始.txt').read_text(encoding='utf-8'), 'new')
-            # game payload must stay untouched even if the zip contains a copy
-            self.assertEqual((root / 'game-files' / 'SMC-Crow-Offline-SideStore.ipa').read_bytes(), b'game')
-            self.assertTrue(Path(summary['backup']).is_dir())
+    def test_reject_wrong_package_for_installation_guide(self):
+        for name in ('Crow-Desktop.zip', 'Crow-iOS-update-0.4.3.zip', 'Crow-bytes.zip', 'SMC-iOS-debug.zip'):
+            self.assertIsNone(updater._pick_ios_bundle({'version': '0.4.5', 'assets': [{'name': name}]}))
+        for suffix in ('Small-Update', 'All-in-One-Windows-x64'):
+            name = 'Crow-iOS-Installer-0.4.5-' + suffix + '.zip'
+            self.assertEqual(updater._pick_ios_bundle({'version': '0.4.5', 'assets': [{'name': name}]})['name'], name)
 
-    def test_apply_app_update_requires_trusted_digest(self):
-        asset = {'name': 'Crow-iOS-update.zip', 'size': 10, 'url': 'https://x/u.zip', 'digest': ''}
-        with self.assertRaisesRegex(core.SetupError, 'SHA-256'):
-            updater.apply_app_update({'kind': 'app', 'latest': '0.4.4', 'bundle': asset},
-                                     log=lambda _t: None)
+    def test_bad_release_payload_does_not_break_other_channel(self):
+        with patch.object(updater, '_request_json', side_effect=[[], {'assets': [], 'tag_name':'v2.4.8'}]):
+            result = updater.check_all_updates()
+        self.assertTrue(result['app']['error'])
+        self.assertEqual(result['iloader']['latest'], '2.4.8')
 
-    def test_apply_app_update_requires_launcher_in_package(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            (root / 'Crow-iOS-Installer.exe').write_bytes(b'old-exe')
-            import io
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, 'w') as zf:
-                zf.writestr('Crow-iOS-Installer.exe', b'new-exe')
-            payload = buf.getvalue()
-            asset = {'name': 'Crow-iOS-update.zip', 'size': len(payload), 'url': 'https://x/u.zip',
-                     'digest': 'sha256:' + hashlib.sha256(payload).hexdigest()}
-            def fake_download(url, dest, **kw):
-                dest = Path(dest); dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(payload)
-                return {'path': str(dest), 'bytes': len(payload), 'sha256': hashlib.sha256(payload).hexdigest()}
-            with patch.object(core, 'package_root', return_value=root), \
-                 patch.object(updater, '_download', side_effect=fake_download):
-                with self.assertRaisesRegex(core.SetupError, '不完整'):
-                    updater.apply_app_update({'kind': 'app', 'latest': '0.4.4', 'bundle': asset},
-                                             log=lambda _t: None)
-            self.assertEqual((root / 'Crow-iOS-Installer.exe').read_bytes(), b'old-exe')
+    def test_overlapping_workers_keep_gc_off_until_the_last_exit(self):
+        import gc
+        import threading
+        started = [threading.Event() for _ in range(2)]
+        stop = [threading.Event() for _ in range(2)]
+        def hold(i):
+            started[i].set()
+            stop[i].wait(5)
+        before = gc.isenabled()
+        threads = []
+        try:
+            for i in range(2):
+                threads.append(core.start_worker(lambda n=i: hold(n)))
+                self.assertTrue(started[i].wait(2))
+            stop[0].set()
+            threads[0].join(2)
+            self.assertFalse(threads[0].is_alive())
+            self.assertTrue(threads[1].is_alive())
+            self.assertFalse(gc.isenabled())
+        finally:
+            for event in stop:
+                event.set()
+            for thread in threads:
+                thread.join(2)
+        self.assertEqual(gc.isenabled(), before)
 
     def test_check_app_update_requires_ios_asset_and_trusted_digest(self):
         # a zip with no iOS/crow marker is never used
@@ -876,7 +809,15 @@ class UpdateChannelTests(unittest.TestCase):
             joined = ' '.join(texts)
             self.assertIn('安装器本体', joined)
             self.assertIn('iLoader', joined)
-            self.assertTrue(dlg.apply_btn.instate(['!disabled']))
+            self.assertFalse(hasattr(dlg, 'apply_btn'))
+            app._update_dialog = dlg
+            with patch.object(dlg, 'check') as check:
+                app.show_update_dialog()
+                self.assertIs(app._update_dialog, dlg)
+                check.assert_called_once_with()
+            with patch.object(guided.webbrowser, 'open') as opened:
+                dlg.downloads_btn.invoke()
+                opened.assert_called_once_with(updater.DOWNLOAD_PAGE)
             dlg.close()
             root.update()
         finally:
@@ -909,6 +850,7 @@ class AccountSwitchSecurityTests(unittest.TestCase):
                 root.geometry('1000x680+20+20')
                 app = guided.Guide(root, auto_probe=False, show_first_run=False, auto_update=False)
                 app.private = temp
+                app.session.directory = str(temp / 'game-files')
                 dialog = guided.AccountSwitchDialog(app, auto_scan=False)
                 dialog.window.attributes('-alpha', 0.0)
                 game_a = core.GAME_PREFIX + '.A'
@@ -1047,12 +989,12 @@ class AccountSwitchSecurityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             context = self._context(folder)
             app = FakeAfc(); app.files['/Documents/smc_login.json'] = self.OLD
-            original = app.rename
-            async def failing(source, target):
+            original = app.link
+            async def failing(source, target, type_):
                 if target == '/Documents/smc_login.json' and '.import-' in source:
                     raise OSError('synthetic replace failure')
-                return await original(source, target)
-            app.rename = failing
+                return await original(source, target, type_)
+            app.link = failing
             with self.assertRaisesRegex(core.SetupError, '手机上现在有账号文件') as caught:
                 asyncio.run(device.apply_account_switch(context, 'A', core.GAME_PREFIX, app, self.NEW))
             # the message must state the real outcome, never a blanket "not overwritten"
@@ -1065,12 +1007,12 @@ class AccountSwitchSecurityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             context = self._context(folder)
             app = FakeAfc(); app.files['/Documents/smc_login.json'] = self.OLD
-            original = app.rename
-            async def failing(source, target):
-                if '.import-' in source or '.crows-old-' in source:
+            original = app.link
+            async def failing(source, target, type_):
+                if target == device.ACCOUNT_FILE and ('.import-' in source or '.crows-old-' in source):
                     raise OSError('synthetic swap failure')
-                return await original(source, target)
-            app.rename = failing
+                return await original(source, target, type_)
+            app.link = failing
             with self.assertRaises(core.SetupError) as caught:
                 asyncio.run(device.apply_account_switch(context, 'A', core.GAME_PREFIX, app, self.NEW))
             message = str(caught.exception)
@@ -1175,6 +1117,7 @@ class AccountSwitchSecurityTests(unittest.TestCase):
             try:
                 app = guided.Guide(root, auto_probe=False, show_first_run=False, auto_update=False)
                 app.private = temp
+                app.session.directory = str(temp / 'game-files')
                 dialog = guided.AccountSwitchDialog(app, auto_scan=False)
                 dialog.window.attributes('-alpha', 0.0)
                 game = core.GAME_PREFIX + '.TEAM'
@@ -1204,6 +1147,12 @@ class AccountSwitchSecurityTests(unittest.TestCase):
                      patch.object(guided.filedialog, 'asksaveasfilename', return_value=str(target)):
                     dialog.export(); self.assertTrue(wait_idle())
                 self.assertTrue(target.is_file())
+                target.write_bytes(b'previous fixture')
+                with patch.object(device, 'export_account_backup', new=fake_export), \
+                     patch.object(guided.filedialog, 'asksaveasfilename', return_value=str(target)):
+                    dialog.export(); self.assertTrue(wait_idle())
+                self.assertEqual(target.read_bytes(), b'previous fixture')
+                self.assertIn('同名', dialog.message_var.get())
                 self.assertFalse(target.with_suffix('.json.part').exists(),
                                  'the .part staging file must be removed')
                 self.assertFalse(list(temp.glob('*.part')))
@@ -1296,6 +1245,100 @@ class WizardGuardTests(unittest.TestCase):
         finally:
             try: root.destroy()
             except Exception: pass
+
+    def test_probe_never_switches_to_another_device(self):
+        app = guided.Guide.__new__(guided.Guide)
+        with patch.object(device, 'devices', return_value=['A', 'B']), \
+             patch.object(device, 'device_overview', return_value={'name': 'B'}) as overview:
+            self.assertEqual(asyncio.run(app._probe_device_async())['state'], 'multiple')
+            overview.assert_not_called()
+            self.assertEqual(asyncio.run(app._probe_device_async('B'))['name'], 'B')
+            overview.assert_called_once_with('B')
+        with patch.object(device, 'devices', return_value=['A']), \
+             patch.object(device, 'device_overview') as overview:
+            self.assertEqual(asyncio.run(app._probe_device_async('B'))['state'], 'missing')
+            overview.assert_not_called()
+
+    def test_refresh_queue_disconnect_and_reconnect_keep_same_target(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        app = guided.Guide(root, auto_probe=False, show_first_run=False, auto_update=False)
+        app._auto_probe_enabled = True
+        app.session.select('B')
+        app.compact = False
+        app.choose({'name':'B', 'os':'18.0', 'apps':[], 'overview':{'name':'B', 'free_bytes':32*device.GIB}})
+        jobs = []
+        def collect():
+            jobs.pop(0)()
+            root.after_cancel(app._device_collect_after)
+            app._collect_device_probe()
+        with patch.object(core, 'start_worker', side_effect=jobs.append), \
+             patch.object(device, 'devices', side_effect=[['A','B'], ['A'], ['A','B']]), \
+             patch.object(device, 'device_overview', side_effect=[
+                 {'name':'B', 'free_bytes':32*device.GIB}, {'name':'B','free_bytes':0}]) as read, \
+             patch.object(app, 'open_sign_game') as sign, \
+             patch.object(guided.messagebox, 'askyesno', return_value=False) as confirm:
+            app.show_device_details()
+            self.addCleanup(app.device_window.close)
+            app.device_window.refresh()
+            app.device_window.refresh()
+            self.assertEqual(len(jobs), 1)
+            collect()
+            self.assertEqual(len(jobs), 1)
+            with self.assertRaises(core.SetupError):
+                app.confirm_device()
+            collect()
+            self.assertEqual(app.device_state['state'], 'missing')
+            self.assertIsNone(app.snapshot['overview'])
+            with self.assertRaises(core.SetupError):
+                app.confirm_device()
+            app.device_window.refresh()
+            collect()
+            self.assertEqual(app.snapshot['overview']['free_bytes'], 0)
+            self.assertEqual([c.args for c in read.call_args_list], [('B',), ('B',)])
+            app.confirm_device()
+            confirm.assert_called_once()
+            sign.assert_not_called()
+
+    def test_running_loader_survives_home_and_blocks_disk_switch(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        app = guided.Guide(root, auto_probe=False, show_first_run=False, auto_update=False)
+        running = Mock()
+        running.poll.return_value = None
+        ipa = Path('unused.ipa')
+        with patch.object(guided.platform_tools, 'launch_loader', return_value=running) as launch, \
+             patch.object(guided.filedialog, 'askdirectory') as select, patch.object(app, 'context'):
+            app.open_loader(ipa)
+            app.home_screen()
+            app.open_loader(ipa)
+            with self.assertRaisesRegex(core.SetupError, '完全退出'):
+                app.choose_loader_temp(ipa)
+            self.assertEqual(launch.call_count, 1)
+            select.assert_not_called()
+
+    def test_offline_start_skips_automatic_checks_but_keeps_manual_refresh(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        app = guided.Guide(root, show_first_run=False, automatic_checks=False)
+        self.assertFalse(app._auto_update_enabled)
+        self.assertIsNone(app._device_tick_after)
+        app.connect_screen()
+        self.assertIsNone(app._device_tick_after)
+        with patch.object(app, '_start_device_probe') as probe:
+            app._device_probe_now(manual=True)
+            probe.assert_called_once_with()
+
+    def test_manual_prefers_packaged_docs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            manual = base / 'docs' / '使用说明.txt'
+            manual.parent.mkdir()
+            manual.write_text('sample', encoding='utf-8')
+            with patch.object(core, 'package_root', return_value=base), \
+                 patch.object(guided.os, 'startfile', create=True) as opened:
+                guided.Guide.user_manual(None)
+            opened.assert_called_once_with(manual)
 
     def test_confirm_uses_the_displayed_profile(self):
         """The confirm dialog must read the same profile the strip is showing."""
@@ -1454,7 +1497,8 @@ class ReleaseProcessTests(unittest.TestCase):
     def test_review_scope_covers_shipped_documents(self):
         import build_package
         scope = set(build_package.REVIEWED)
-        for name in ('从这里开始.txt', '使用说明.txt', '小更新使用说明.txt', 'guided.py', 'updater.py'):
+        for name in (*build_package.SOURCE, '从这里开始.txt', '使用说明.txt', '小更新使用说明.txt',
+                     'docs/SMC-Save-Bridge-offline.html', 'hooks/hook-workflow.py'):
             self.assertIn(name, scope, name + ' must be in the review scope')
 
     def test_save_bridge_page_is_present_and_offline(self):
@@ -1470,7 +1514,7 @@ class ReleaseProcessTests(unittest.TestCase):
         import guided
         here = Path(guided.__file__).resolve().parent
         for name in ('从这里开始.txt', '使用说明.txt', '小更新使用说明.txt'):
-            path = here.parent / name if name == '从这里开始.txt' else here / name
+            path = here / name
             if not path.is_file():
                 path = here.parent / 'docs' / name
             if not path.is_file():
@@ -1573,6 +1617,7 @@ def check_account():
         root.geometry('1000x680+40+40')
         app=guided.Guide(root,auto_probe=False,show_first_run=False,auto_update=False)
         app.private=temp
+        app.session.directory=str(temp/'game-files')
         root.report_callback_exception=lambda typ,err,tb:errors.append(typ.__name__+': '+str(err))
         old_content=b'{"username":"old-account","token":"old-token","udid":"0000"}'
         new_content=b'{"username":"new-account","token":"new-token","udid":"0000"}'
@@ -1768,6 +1813,7 @@ def check_transition():
         root.geometry('960x640+40+40')
         app=guided.Guide(root,auto_probe=False,show_first_run=False,auto_update=False)
         app.private=temp
+        app.session.directory=str(temp/'game-files')
         root.report_callback_exception=lambda typ,err,tb:errors.append(typ.__name__+': '+str(err))
 
         def pump(ms):
@@ -1957,6 +2003,7 @@ def check_device():
                 root.update(); time.sleep(0.01)
         if app.device_state.get('state') != 'connected' or app.device_state.get('model') != 'iPhone 14 Pro':
             errors.append('auto-probe:' + str(app.device_state.get('state')))
+        app._auto_probe_enabled = False  # later checks supply their own data
         pump(150)
         canvas_inside(app.device_canvas, 'home-strip')
         canvas_inside(app.home_canvas, 'home-cards')
@@ -2043,7 +2090,7 @@ def check_first_run():
         root.geometry('1000x680+40+40')
         root.attributes('-topmost', True)
         root.lift()
-        app = guided.Guide(root, auto_probe=False, show_first_run=False)
+        app = guided.Guide(root, auto_probe=False, show_first_run=False, auto_update=False)
         app.private = temp
         app._fx_ready = False
         root.report_callback_exception = lambda typ, err, tb: errors.append(typ.__name__ + ': ' + str(err))
@@ -2163,7 +2210,7 @@ def check_updates():
         fake = {
             'checked_at': '2026-12-28 00:00:00', 'any_available': True, 'errors': [],
             'app': {'kind': 'app', 'title': '安装器本体', 'current': '0.4.3', 'latest': '0.4.4',
-                    'available': True, 'ready': True, 'notes': 'ui fixes', 'release_url': 'https://github.com/zzzcbz/smc-installers/releases/tag/v0.4.4'},
+                    'available': True, 'ready': True, 'notes': 'ui fixes', 'release_url': 'https://github.com/Porphyria0/smc-installers/releases/tag/v0.4.4'},
             'iloader': {'kind': 'iloader', 'title': 'iLoader', 'current': '2.4.8', 'latest': '2.4.8',
                         'available': False, 'ready': True, 'notes': '', 'release_url': 'https://github.com/nab138/iloader/releases'},
         }
@@ -2186,8 +2233,8 @@ def check_updates():
             errors.append('no-loader-row')
         if '0.4.4' not in joined:
             errors.append('no-latest-version')
-        if dlg.apply_btn.instate(['disabled']):
-            errors.append('apply-not-enabled')
+        if hasattr(dlg,'apply_btn') or dlg.downloads_btn.instate(['disabled']):
+            errors.append('not-read-only')
         # a mocked check must flip rows to up-to-date
         payload = {
             'checked_at': '2026-12-28 00:00:01', 'any_available': False, 'errors': [],
@@ -2202,8 +2249,8 @@ def check_updates():
         pump(120)
         if dlg.pending:
             errors.append('check:timeout')
-        if dlg.apply_btn.instate(['!disabled']):
-            errors.append('apply-still-enabled')
+        if hasattr(dlg,'apply_btn'):
+            errors.append('unexpected-write-button')
         if '最新' not in dlg.message_var.get():
             errors.append('no-up-to-date-message:' + dlg.message_var.get()[:40])
         dlg.close()

@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "verified_date": "2026-10-27",
-  "iloader_verified_date": "2026-12-16",
+  "iloader_verified_date": "2026-12-28",
   "app_version": "1.0.18257",
   "app_build": "2062603",
   "sources": [
@@ -183,5 +183,5 @@
       "version": "0.7.0-20261027.1507+cd260851"
     }
   },
-  "revision": "iLoader 2.4.8; dark mecha HUD interface; click feedback; mecha cut-in page transitions with selectable/custom backgrounds; read-only device status panel with minimum-requirement and storage checks; account backup export/import as plain smc_login.json (account switching) with bundled offline 存档中转站 cross-platform converter page; GitHub auto-update channel for the installer and iLoader; first-launch guide; step fixes. Original by 卟啉君; modified by 王八、寒枭."
+  "revision": "iLoader 2.4.8; dark mecha HUD interface; click feedback; mecha cut-in page transitions with selectable/custom backgrounds; read-only device status panel with minimum-requirement and storage checks; account backup export/import as plain smc_login.json (account switching) with bundled offline 存档中转站 cross-platform converter page; read-only version checks for the installer and iLoader, verified backups and interrupted switch recovery; first-launch guide; step fixes. Original by 卟啉君; modified by 王八、寒枭."
 }

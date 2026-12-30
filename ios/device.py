@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import time
@@ -10,7 +11,8 @@ import uuid
 import zipfile
 import zlib
 
-from core import (BLOCK, GAME_PREFIX, STORE_PREFIX, SetupError, Cancelled, inspect_expansions,
+from core import (BLOCK, GAME_PREFIX, STORE_PREFIX, SetupError, inspect_expansions,
+                  atomic_json, exclusive_directory,
                   pure_remote_pairing, signed_bundle, game_bundle)
 
 
@@ -112,7 +114,9 @@ MODEL_TABLE = {
 # report the range instead of guessing a single number.
 M4_RAM_LOW = 8
 M4_RAM_HIGH = 16
-M4_RAM_TIER_BYTES = 1024 ** 4   # 1 TB and up get the 16 GB tier
+# TotalDataCapacity is a data volume, not the nominal size printed on the box.
+# Leave a gap between tiers instead of guessing the memory of ambiguous devices.
+M4_STORAGE_RANGES = ((200, 275, 8), (420, 550, 8), (900, 1100, 16), (1800, 2200, 16))
 
 
 def resolve_ram(model_row, total_bytes=None):
@@ -125,11 +129,11 @@ def resolve_ram(model_row, total_bytes=None):
     if ram != 'storage-m4':
         return ram, (f'{ram:g} GB' if ram else '未知')
     total = _as_int(total_bytes)
-    if total is None or total <= 0:
-        return None, f'{M4_RAM_LOW} 或 {M4_RAM_HIGH} GB（按储存容量）'
-    if total >= M4_RAM_TIER_BYTES:
-        return M4_RAM_HIGH, f'{M4_RAM_HIGH} GB（储存 ≥ 1 TB）'
-    return M4_RAM_LOW, f'{M4_RAM_LOW} GB（储存 < 1 TB）'
+    if total is not None:
+        for lo, hi, gb in M4_STORAGE_RANGES:
+            if lo * 10**9 <= total <= hi * 10**9:
+                return gb, f'{gb} GB（按储存容量估算）'
+    return None, f'{M4_RAM_LOW} 或 {M4_RAM_HIGH} GB（按储存容量）'
 
 MIN_IOS = '13.0'
 MIN_IOS_TUPLE = (13, 0)
@@ -324,7 +328,7 @@ def evaluate_device(info, manifest):
     storage = {
         'ipa_bytes': req['ipa_bytes'], 'assets_bytes': req['assets_bytes'], 'need_bytes': req['need_bytes'],
         'min_free_bytes': req['min_free_bytes'], 'rec_free_bytes': req['rec_free_bytes'],
-        'free_bytes': free, 'total_bytes': total, 'level': storage_level, 'short': storage_short, 'text': storage_text,
+        'free_bytes': free if free_known else None, 'total_bytes': total, 'level': storage_level, 'short': storage_short, 'text': storage_text,
     }
     if storage_level == 'fail' and overall != 'fail':
         overall, short, verdict = 'fail', '空间不足', '可用储存不足，可能无法完成下载/安装，请先清理空间'
@@ -495,6 +499,7 @@ async def read_login_file(context, app):
 
 
 async def backup_account(context, serial, bundle, app, phase):
+    require_resolved_switch(context, serial, bundle)
     import json
     journal = json.loads(context.journal.read_text(encoding='utf-8')) if context.journal.exists() else {}
     history=account_history(journal)
@@ -520,6 +525,7 @@ async def backup_account(context, serial, bundle, app, phase):
     with target.open('xb') as stream:
         stream.write(content)
         stream.flush()
+        os.fsync(stream.fileno())
     if target.read_bytes() != content:
         raise SetupError('本机账号备份回读不一致，未开始后续写入。')
     result = {'present': True, 'device': serial, 'bundle': bundle, 'path': str(target),
@@ -559,25 +565,41 @@ def build_account_backup(content, **_unused):
     return _account_content(content)
 
 
-def parse_account_backup(raw):
-    """Validate a plain smc_login.json file and return its exact bytes. Never touches a device.
+def _unique_object(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError('duplicate field')
+    return data
 
-    The project's login file is a single JSON object with at least one key; anything
-    else (arrays, scalars, empty objects, non-JSON) is unrelated or corrupt and is refused.
-    """
-    if not isinstance(raw, (bytes, bytearray)) or not raw or len(raw) > ACCOUNT_BACKUP_FILE_LIMIT:
-        raise SetupError('备份文件为空或过大，请选择游戏的 smc_login.json 文件。')
-    content = bytes(raw)
+
+def _invalid_number(_):
+    raise ValueError('non-finite number')
+
+
+def parse_account_backup(raw):
+    """Check the login record, preserving BOM, spacing and extra game fields verbatim."""
+    content = _account_content(raw)
     try:
-        data = json.loads(content.decode('utf-8-sig'))
-    except Exception:
-        raise SetupError('这不是有效的 JSON 文件。请直接选择游戏的 smc_login.json 文件，不要选别的文件。') from None
-    if not isinstance(data, dict) or not data:
-        raise SetupError('这个 JSON 文件不是游戏账号文件的格式（应为包含字段的 JSON 对象），已拒绝导入。')
-    for key in data:
-        if not isinstance(key, str):
-            raise SetupError('这个 JSON 文件不是游戏账号文件的格式，已拒绝导入。')
+        data = json.loads(content.decode('utf-8-sig'), object_pairs_hook=_unique_object,
+                          parse_constant=_invalid_number)
+    except (ValueError, RecursionError):
+        raise SetupError('账号备份不是有效的 JSON。请重新选择游戏导出的 smc_login.json。') from None
+    if not isinstance(data, dict):
+        raise SetupError('所选文件不是游戏账号备份。')
+    # The game owns the opaque token. Do not convert credentials or synthesize missing fields.
+    user, token = data.get('username'), data.get('token')
+    if (not isinstance(user, str) or not re.fullmatch(r'[A-Za-z0-9_.@-]{1,128}', user)
+            or not isinstance(token, str) or not re.fullmatch(r'[\x21-\x7e]+', token)):
+        raise SetupError('所选文件缺少有效账号名或登录凭据。请选择原始 smc_login.json，其他格式先用存档中转站转换。')
+    if 'udid' in data and (not isinstance(data['udid'], str)
+                           or not re.fullmatch(r'[\x21-\x7e]{1,256}', data['udid'])):
+        raise SetupError('账号备份中的设备字段无效，请重新导出或用存档中转站转换。')
     return {'content': content, 'sha256': account_digest(content), 'size': len(content)}
+
+
+def read_backup_bytes(path):
+    with Path(path).open('rb') as stream:
+        return _account_content(stream.read(ACCOUNT_BACKUP_MAX_BYTES + 1))
 
 
 async def export_account_from_app(context, app):
@@ -610,249 +632,300 @@ def _write_private_backup(context, content, tag):
     with target.open('xb') as stream:
         stream.write(content)
         stream.flush()
+        os.fsync(stream.fileno())
     if target.read_bytes() != content:
         raise SetupError('本机账号备份回读不一致，已停止，未改动手机上的账号。')
     return target
 
 
-# Phase names recorded around a switch so a crash, timeout or disconnect leaves a
-# trace that can be inspected instead of guessing what happened to smc_login.json.
-SWITCH_PHASES = ('verify-target', 'read-old', 'backup-old', 'write-temp', 'verify-temp',
-                 'replace', 'verify-new', 'record', 'done')
+# An intent is saved before the first remote rename. It survives a process exit,
+# even if the user opens the wizard from another game-files directory next time.
+RECONCILE_SECONDS = 5
+PENDING_MESSAGE = ('上次切换结果待核对。请勿打开或卸载游戏。连接原设备、选择原游戏，'
+                   '点「核对上次切换」。请保留手机文件和电脑上的 private-backups 文件夹。')
 
 
-def _save_switch_phase(context, phase, **fields):
-    """Best-effort local record of the in-flight switch. Never raises."""
-    payload = {'phase': phase, 'updated_at': time.strftime('%Y-%m-%d %H:%M:%S'), **fields}
+def _backup_root(context):
+    return Path(getattr(context, 'backup_directory', context.directory / 'private-backups'))
+
+
+def _intent_path(context, serial, bundle):
+    return _backup_root(context) / '.switches' / account_key(serial, bundle) / 'pending.json'
+
+
+def has_pending_switch(context, serial, bundle):
+    return pending_in(_backup_root(context), serial, bundle)
+
+
+def pending_in(backup_root, serial, bundle):
     try:
-        journal = json.loads(context.journal.read_text(encoding='utf-8')) if context.journal.exists() else {}
-    except Exception:
-        journal = {}
-    journal['account_switch_phase'] = payload
-    try:
-        context.save(account_switch_phase=payload)
-    except Exception:
-        # The journal write itself failed; keep going so the device stays consistent
-        # and report the situation from the device side (see _switch_failure_report).
-        pass
-    return payload
+        (backup_root / '.switches' / account_key(serial, bundle) / 'pending.json').stat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True  # a locked or unreadable record must not authorize a fresh swap
+    return True
 
 
-async def _describe_account_state(app):
-    """Return an honest description of what smc_login.json looks like right now."""
-    exists = False
-    sha = ''
-    size = 0
-    try:
-        exists = await rpc(app.exists(ACCOUNT_FILE))
-        if exists:
-            data = await rpc(app.get_file_contents(ACCOUNT_FILE))
-            data = bytes(data) if isinstance(data, (bytes, bytearray)) else b''
-            size = len(data)
-            sha = account_digest(data) if data else ''
-    except Exception:
-        return {'exists': exists, 'sha256': '', 'size': 0, 'readable': False}
-    return {'exists': exists, 'sha256': sha, 'size': size, 'readable': True}
+def require_resolved_switch(context, serial, bundle):
+    if has_pending_switch(context, serial, bundle):
+        raise SetupError(PENDING_MESSAGE)
 
 
-async def _restore_old_account(app, old_remote, content):
-    """Try to put smc_login.json back the way it was. Returns True when restored."""
-    try:
-        if await rpc(app.exists(ACCOUNT_FILE)):
-            await rpc(app.rm(ACCOUNT_FILE, force=True))
-        if await rpc(app.exists(old_remote)):
-            await rpc(app.rename(old_remote, ACCOUNT_FILE))
-            return True
-    except Exception:
-        pass
-    return False
+async def _remote_bytes(app, path):
+    """None means confirmed absent. Read errors and malformed files always propagate."""
+    if not await rpc(app.exists(path)):
+        return None
+    size = await regular_file(app, path, ACCOUNT_BACKUP_MAX_BYTES)
+    raw = _account_content(await rpc(app.get_file_contents(path)))
+    if len(raw) != size or await regular_file(app, path, ACCOUNT_BACKUP_MAX_BYTES) != size:
+        raise SetupError('核对时文件大小发生变化。')
+    return raw
 
 
-def _switch_failure_report(state, restored, extra=''):
-    """Build a message that states what really happened, never a blanket reassurance."""
-    if state.get('exists') and state.get('readable'):
-        shown = state.get('sha256', '')[:16]
-        head = f'手机上现在有账号文件（{state.get("size", 0)} 字节，SHA-256 {shown}…）。'
-    elif state.get('exists'):
-        head = '手机上现在有账号文件，但读取校验未完成。'
-    else:
-        head = '手机上现在没有账号文件。'
-    if restored:
-        tail = '已把切换前的账号恢复回手机，请打开游戏核对角色。'
-    else:
-        tail = ('未能自动恢复；切换前的账号已保存在本机 private-backups，请用「选择备份并切换账号…」'
-                '导回该备份，不要卸载游戏。')
-    return head + tail + ((' ' + extra) if extra else '')
+def _load_copy(context, path, digest):
+    target = Path(path).resolve(strict=True)
+    if (target.name != 'smc_login.json' or target.parent.parent != _backup_root(context).resolve()
+            or account_digest(data := read_backup_bytes(target)) != digest):
+        raise SetupError('本机备份与切换记录不一致，已停止。请保留现有文件。')
+    return data
+
+
+async def _link_exclusive(app, source, target):
+    # AFC rename has no portable NOREPLACE guarantee. A hard link publishes
+    # a complete verified file only when the destination name is still free.
+    from pymobiledevice3.services.afc import AfcLinkType
+    await rpc(app.link(source, target, AfcLinkType.HARDLINK))
+
+
+async def _unlink_copy(app, path, expected):
+    # Never recursively remove a directory or remove a different file.
+    if await _remote_bytes(app, path) == expected:
+        await rpc(app.rm_single(path))
+
+
+class _AccountSwitch:
+    def __init__(self, context, serial, bundle, app):
+        self.context, self.serial, self.bundle, self.app = context, serial, bundle, app
+        self.intent = _intent_path(context, serial, bundle)
+        self.record = {'device': serial, 'bundle': bundle}
+
+    def phase(self, name, **details):
+        self.record.update(phase=name, updated_at=time.strftime('%Y-%m-%d %H:%M:%S'))
+        self.context.save(account_switch_phase={**self.record, **details})
+
+    def load(self):
+        # Never use an arbitrary remote path from a journal. Rebuild only our two
+        # names for the original transaction, after checking the device and game.
+        with self.intent.open('rb') as stream:
+            payload = stream.read(32769)
+        if len(payload) > 32768:
+            raise SetupError(PENDING_MESSAGE)
+        row = json.loads(payload)
+        if (row.get('device') != self.serial or row.get('bundle') != self.bundle
+                or not re.fullmatch('[0-9a-f]{32}', row.get('token', ''))):
+            raise SetupError(PENDING_MESSAGE)
+        self.record = row
+        self.paths(row['token'])
+        self.new = _load_copy(self.context, row['backup_path'], row['new_sha256'])
+        parse_account_backup(self.new)
+        self.old = None
+        if row['old_sha256']:
+            self.old = _load_copy(self.context, row['previous_path'], row['old_sha256'])
+        elif row['previous_path']:
+            raise SetupError(PENDING_MESSAGE)
+
+    def paths(self, token):
+        self.temp = ACCOUNT_FILE + '.import-' + token
+        self.aside = ACCOUNT_FILE + '.crows-old-' + token
+        self.record.update(token=token, temp=self.temp, old_remote=self.aside)
+
+    async def prepare(self, content, note, expect_current_sha):
+        self.phase('verify-target')
+        self.context.check()
+        self.new = content
+        self.old = (await read_login_file(self.context, self.app)
+                    if await rpc(self.app.exists(ACCOUNT_FILE)) else None)
+        old_sha = account_digest(self.old) if self.old is not None else ''
+        if expect_current_sha is not None and (not old_sha or old_sha != str(expect_current_sha).lower()):
+            raise SetupError('手机上的账号文件与切换记录不一致，已停止写入。请先核对当前账号。')
+        self.paths(uuid.uuid4().hex)
+        self.record.update(old_sha256=old_sha, new_sha256=account_digest(content),
+                           note=' '.join(str(note or '').split())[:60], previous_path='')
+        self.phase('read-old')
+        if self.old is not None:
+            self.record['previous_path'] = str(_write_private_backup(self.context, self.old, 'before-switch'))
+        self.record['backup_path'] = str(_write_private_backup(self.context, content, 'imported'))
+        self.phase('backup-old')
+        self.phase('write-temp')
+        if await rpc(self.app.exists(self.temp)) or await rpc(self.app.exists(self.aside)):
+            raise SetupError('手机上已存在同名暂存文件，已停止。')
+        handle = await rpc(self.app.fopen(self.temp, 'w'))
+        try:
+            for offset in range(0, len(content), 65536):
+                self.context.check()
+                await rpc(self.app.fwrite(handle, content[offset:offset + 65536]))
+        finally:
+            await rpc(self.app.fclose(handle))
+        if await _remote_bytes(self.app, self.temp) != content:
+            raise SetupError('暂存账号读回与所选文件不一致，已停止。')
+        self.phase('verify-temp')
+        # Test the capability without touching the account. Do not fall back
+        # to a destructive rename when a device refuses exclusive creation.
+        trial = self.temp + '.check'
+        try:
+            await _link_exclusive(self.app, self.temp, trial)
+            if await _remote_bytes(self.app, trial) != self.new:
+                raise SetupError(PENDING_MESSAGE)
+            await rpc(self.app.rm_single(trial))
+        except Exception:
+            raise SetupError('设备未通过安全写入检查。未替换账号，请保留原游戏和备份，检查文件访问与连接。') from None
+        if await _remote_bytes(self.app, ACCOUNT_FILE) != self.old:
+            raise SetupError('替换前手机上的账号文件发生变化，已停止写入，请保留现有文件。')
+        self.context.check()
+        _load_copy(self.context, self.record['backup_path'], self.record['new_sha256'])
+        if self.old is not None:
+            _load_copy(self.context, self.record['previous_path'], self.record['old_sha256'])
+        self.phase('replace')
+        atomic_json(self.intent, self.record)
+
+    async def replace(self):
+        if self.old is not None:
+            await rpc(self.app.rename(ACCOUNT_FILE, self.aside))
+            # The game may have changed the file between the last read and rename.
+            if await _remote_bytes(self.app, self.aside) != self.old:
+                raise SetupError('替换时手机上的账号已变化。')
+        self.context.check()
+        if await rpc(self.app.exists(ACCOUNT_FILE)):
+            raise SetupError('替换时手机上出现了另一个账号文件，已停止。')
+        await _link_exclusive(self.app, self.temp, ACCOUNT_FILE)
+        self.phase('verify-new')
+        if await _remote_bytes(self.app, ACCOUNT_FILE) != self.new:
+            raise SetupError('写入后账号内容待核对。')
+
+    async def commit(self):
+        row = self.record
+        previous = {'present': self.old is not None, 'path': row['previous_path'], 'sha256': row['old_sha256']}
+        if self.old is not None:
+            previous.update(device=self.serial, bundle=self.bundle)
+        try:
+            self.phase('record')
+            _load_copy(self.context, row['backup_path'], row['new_sha256'])
+            if self.old is not None:
+                _load_copy(self.context, row['previous_path'], row['old_sha256'])
+            journal = self.context.journal
+            history = account_history(json.loads(journal.read_text(encoding='utf-8')) if journal.exists() else {})
+            when = row['updated_at']
+            history[account_key(self.serial, self.bundle)] = {
+                'present': True, 'device': self.serial, 'bundle': self.bundle,
+                'path': row['backup_path'], 'sha256': row['new_sha256'],
+                'source': 'account_switch', 'changed_at': when}
+            summary = {'device': self.serial, 'bundle': self.bundle, 'previous': previous,
+                       'new_sha256': row['new_sha256'], 'new_backup_path': row['backup_path'],
+                       'changed_at': when, 'note': row['note']}
+            self.context.save(account_baselines=history, account_switch=summary,
+                              account_switch_phase={**row, 'phase': 'done'})
+            self.intent.unlink()
+        except Exception:
+            raise SetupError('新账号已写入手机并读回，但本机记录未完成。' + PENDING_MESSAGE) from None
+        for path, data in ((self.aside, self.old), (self.temp, self.new)):
+            if data is not None:
+                try:
+                    await _unlink_copy(self.app, path, data)
+                except (Exception, asyncio.CancelledError):
+                    pass  # a verified private backup and the committed journal are durable
+        return {'serial': self.serial, 'bundle': self.bundle, 'previous': previous,
+                'backup_path': row['backup_path'], 'sha256': row['new_sha256'],
+                'note': row['note'], 'changed_at': when}
+
+    async def reconcile(self):
+        """Inspect the live paths after cancellation, ambiguous RPC completion or restart."""
+        self.load()
+        live = await _remote_bytes(self.app, ACCOUNT_FILE)
+        aside = await _remote_bytes(self.app, self.aside)
+        staged = await _remote_bytes(self.app, self.temp)
+        if staged is not None and staged != self.new:
+            raise SetupError(PENDING_MESSAGE)
+        if live == self.new:
+            if aside is not None and aside != self.old:
+                raise SetupError(PENDING_MESSAGE)
+            return {'state': 'committed', 'result': await self.commit()}
+        restored = False
+        if live is None and self.old is not None and aside == self.old:
+            # Do not delete the live account to "make room". An unexpected file
+            # belongs to the player, even when a previous operation timed out.
+            if await rpc(self.app.exists(ACCOUNT_FILE)):
+                raise SetupError(PENDING_MESSAGE)
+            await _link_exclusive(self.app, self.aside, ACCOUNT_FILE)
+            live = await _remote_bytes(self.app, ACCOUNT_FILE)
+            restored = True
+        if live != self.old or (aside is not None and aside != self.old):
+            raise SetupError(PENDING_MESSAGE)
+        if aside is not None:
+            await _unlink_copy(self.app, self.aside, self.old)
+        self.phase('failed', restored=restored)
+        self.intent.unlink()
+        if restored:
+            message = '手机上现在有账号文件。已把切换前的账号恢复回手机，并已读回核对。'
+        elif live is None:
+            message = '切换前和当前均未找到账号文件，所选备份没有生效。'
+        else:
+            message = '已核对手机上的原账号文件，所选备份没有生效。'
+        return {'state': 'restored' if restored else 'unchanged', 'message': message}
+
+
+async def recover_account_switch(context, serial, bundle, app):
+    switch = _AccountSwitch(context, serial, bundle, app)
+    with exclusive_directory(switch.intent.parent):
+        if not switch.intent.is_file():
+            raise SetupError('没有找到这台设备和这份游戏的待核对记录。')
+        try:
+            return await switch.reconcile()
+        except (Exception, asyncio.CancelledError):
+            raise SetupError('未能自动恢复。' + PENDING_MESSAGE) from None
 
 
 async def apply_account_switch(context, serial, bundle, app, content, note='',
-                              expect_current_sha=None, expect_content_sha=None):
-    """Write smc_login.json into an open app container, with automatic backup and rollback.
-
-    expect_current_sha / expect_content_sha are used by the undo path: the caller must
-    prove which file is on the device right now and which bytes are about to be written
-    before anything is touched. A mismatch aborts without writing.
-    """
-    content = _account_content(content)
-    new_sha = account_digest(content)
-    if expect_content_sha is not None and new_sha != str(expect_content_sha).lower():
+                               expect_current_sha=None, expect_content_sha=None):
+    parsed = parse_account_backup(content)
+    if expect_content_sha is not None and parsed['sha256'] != str(expect_content_sha).lower():
         raise SetupError('要写入的备份文件与切换记录里的摘要不一致，已停止。请重新选择备份文件。')
-    _save_switch_phase(context, 'verify-target', device=serial, bundle=bundle, new_sha256=new_sha)
-    # Read the current account first so we can prove the target has not moved.
-    old = None
-    old_sha = ''
-    previous = {'present': False, 'path': '', 'sha256': ''}
-    if await rpc(app.exists(ACCOUNT_FILE)):
-        old = await read_login_file(context, app)
-        old_sha = account_digest(old)
-        if expect_current_sha is not None and old_sha != str(expect_current_sha).lower():
-            _save_switch_phase(context, 'aborted', device=serial, bundle=bundle,
-                               reason='current-account-changed')
-            raise SetupError('手机上的账号文件与切换记录不一致（可能已被其它方式改动），已停止写入。请先核对当前账号再操作。')
-        _save_switch_phase(context, 'read-old', device=serial, bundle=bundle, old_sha256=old_sha)
-    elif expect_current_sha is not None:
-        _save_switch_phase(context, 'aborted', device=serial, bundle=bundle,
-                           reason='current-account-missing')
-        raise SetupError('切换记录要求当前账号存在，但手机上找不到账号文件，已停止写入。')
-    if old is not None:
-        previous_path = str(_write_private_backup(context, old, 'before-switch'))
-        previous = {'present': True, 'path': previous_path, 'sha256': old_sha,
-                    'device': serial, 'bundle': bundle}
-        _save_switch_phase(context, 'backup-old', device=serial, bundle=bundle,
-                           old_sha256=old_sha, previous_path=previous_path)
-    else:
-        _save_switch_phase(context, 'backup-old', device=serial, bundle=bundle, old_sha256='')
-    token = uuid.uuid4().hex[:10]
-    temp = '/Documents/smc_login.json.import-' + token
-    old_remote = '/Documents/smc_login.json.crows-old-' + token
-    moved_old = False
-    replaced = False
-    try:
-        _save_switch_phase(context, 'write-temp', device=serial, bundle=bundle, temp=temp)
-        handle = await rpc(app.fopen(temp, 'w'))
+    switch = _AccountSwitch(context, serial, bundle, app)
+    with exclusive_directory(switch.intent.parent):
+        require_resolved_switch(context, serial, bundle)
         try:
-            for offset in range(0, len(content), 65536):
-                context.check()
-                block = content[offset:offset + 65536]
-                await rpc(app.fwrite(handle, block))
-        finally:
-            await rpc(app.fclose(handle))
-        if await regular_file(app, temp, ACCOUNT_BACKUP_MAX_BYTES) != len(content):
-            raise SetupError('暂存账号文件大小不符，未改动手机上的原账号。')
-        if await rpc(app.get_file_contents(temp)) != content:
-            raise SetupError('暂存账号文件读回不一致，未改动手机上的原账号。')
-        _save_switch_phase(context, 'verify-temp', device=serial, bundle=bundle)
-        # Re-check the original right before swapping: if it moved since we read it,
-        # stop instead of overwriting an account we never backed up.
-        if old_sha and await rpc(app.exists(ACCOUNT_FILE)):
-            changed = await _describe_account_state(app)
-            if changed.get('sha256') and changed['sha256'] != old_sha:
-                raise SetupError('替换前发现手机上的账号文件已被改动，已停止。未覆盖任何账号。')
-        elif old is not None and not await rpc(app.exists(ACCOUNT_FILE)):
-            raise SetupError('替换前发现手机上的账号文件已消失，已停止。请先确认游戏状态。')
-        _save_switch_phase(context, 'replace', device=serial, bundle=bundle, old_remote=old_remote)
-        if await rpc(app.exists(ACCOUNT_FILE)):
-            await rpc(app.rename(ACCOUNT_FILE, old_remote))
-            moved_old = True
+            await switch.prepare(parsed['content'], note, expect_current_sha)
+        except SetupError:
+            raise
+        except (Exception, asyncio.CancelledError):
+            raise SetupError('未能完成备份或替换前校验，尚未替换游戏账号。请检查空间和连接。') from None
         try:
-            await rpc(app.rename(temp, ACCOUNT_FILE))
-            replaced = True
-        except Exception:
-            restored = False
-            if moved_old:
-                restored = await _restore_old_account(app, old_remote, old)
-            state = await _describe_account_state(app)
-            _save_switch_phase(context, 'failed', device=serial, bundle=bundle,
-                               stage='replace', restored=restored)
-            raise SetupError(_switch_failure_report(state, restored,
-                '替换新账号失败。') ) from None
-        _save_switch_phase(context, 'verify-new', device=serial, bundle=bundle)
-        readback = await _describe_account_state(app)
-        if readback.get('sha256') != new_sha:
-            restored = False
-            if moved_old:
-                restored = await _restore_old_account(app, old_remote, old)
-            state = await _describe_account_state(app)
-            _save_switch_phase(context, 'failed', device=serial, bundle=bundle,
-                               stage='verify-new', restored=restored)
-            raise SetupError(_switch_failure_report(state, restored,
-                '写入后读回校验不一致。'))
-        # Only clean up the aside copy once the new account is proven in place AND
-        # a local copy exists; until then every artefact stays recoverable.
-    except (Cancelled, OSError) as exc:
-        # Disconnect / cancel / timeout: try to leave the device in a known state and
-        # describe exactly what is there now.
-        restored = False
-        if moved_old and not replaced:
-            restored = await _restore_old_account(app, old_remote, old)
-        elif replaced:
-            state_extra = '新账号可能已写入手机，请打开游戏核对角色；切换前的账号在本机 private-backups。'
-            state = await _describe_account_state(app)
-            _save_switch_phase(context, 'interrupted', device=serial, bundle=bundle,
-                               stage='after-replace')
-            raise SetupError(_switch_failure_report(state, False, state_extra)) from None
-        state = await _describe_account_state(app)
-        _save_switch_phase(context, 'interrupted', device=serial, bundle=bundle,
-                           stage='before-replace', restored=restored)
-        raise SetupError(_switch_failure_report(state, restored,
-            '操作被中断或设备断开。')) from None
-    except SetupError:
-        raise
-    except Exception as exc:
-        restored = False
-        if moved_old and not replaced:
-            restored = await _restore_old_account(app, old_remote, old)
-        state = await _describe_account_state(app)
-        _save_switch_phase(context, 'failed', device=serial, bundle=bundle,
-                           stage='unknown', restored=restored)
-        raise SetupError(_switch_failure_report(state, restored,
-            '发生未预期的错误：' + type(exc).__name__)) from None
-    finally:
-        # temp is never needed once we are done; the aside copy is kept until the
-        # local record is written so a crash cannot lose both copies.
-        try:
-            if replaced and await rpc(app.exists(temp)):
-                await rpc(app.rm(temp, force=True))
-        except Exception:
-            pass
-    _save_switch_phase(context, 'record', device=serial, bundle=bundle, new_sha256=new_sha)
-    try:
-        new_path = str(_write_private_backup(context, content, 'imported'))
-        journal = json.loads(context.journal.read_text(encoding='utf-8')) if context.journal.exists() else {}
-        history = account_history(journal)
-        key = account_key(serial, bundle)
-        history[key] = {'present': True, 'device': serial, 'bundle': bundle, 'path': new_path,
-                        'sha256': new_sha, 'source': 'account_switch',
-                        'changed_at': time.strftime('%Y-%m-%d %H:%M:%S')}
-        summary = {'device': serial, 'bundle': bundle, 'previous': previous, 'new_sha256': new_sha,
-                   'new_backup_path': new_path, 'changed_at': time.strftime('%Y-%m-%d %H:%M:%S'),
-                   'note': ' '.join(str(note or '').split())[:60]}
-        context.save(account_baselines=history, account_switch=summary,
-                     account_switch_phase={'phase': 'done', 'updated_at': summary['changed_at'],
-                                           'device': serial, 'bundle': bundle})
-    except Exception:
-        # The account is already switched on the device; say so plainly and point at
-        # the local backup that was written before the failure.
-        state = await _describe_account_state(app)
-        _save_switch_phase(context, 'record-failed', device=serial, bundle=bundle)
-        raise SetupError('新账号已写入手机，但本机校验记录保存失败。'
-                         + _switch_failure_report(state, False,
-                           '切换前的账号已保存在本机 private-backups，请自行保留。')) from None
-    # Everything is recorded; the aside copy is no longer needed.
-    if moved_old:
-        try:
-            if await rpc(app.exists(old_remote)):
-                await rpc(app.rm(old_remote, force=True))
-        except Exception:
-            pass
-    context.emit('账号已切换并通过读回校验；切换前的账号已备份到本机 private-backups。', 1)
-    return {'serial': serial, 'bundle': bundle, 'previous': previous, 'backup_path': new_path,
-            'sha256': new_sha, 'note': summary['note'], 'changed_at': summary['changed_at']}
+            await switch.replace()
+        except (Exception, asyncio.CancelledError):
+            # wait_for cancels the inner task. Handle that cancellation while the
+            # container is still open, with a separate finite reconciliation budget.
+            try:
+                result = await asyncio.wait_for(switch.reconcile(), timeout=RECONCILE_SECONDS)
+            except (Exception, asyncio.CancelledError):
+                raise SetupError('未能自动恢复。' + PENDING_MESSAGE) from None
+            if result['state'] == 'committed':
+                return result['result']
+            raise SetupError(result['message']) from None
+        return await switch.commit()
+
+
+async def reconnect_account_switch(context, serial, bundle):
+    game_bundle(bundle)
+    from pymobiledevice3.services.house_arrest import HouseArrestService
+    async with connect(serial) as client:
+        await validate_game(client, bundle, context.manifest)
+        async with await rpc(HouseArrestService.create(client, bundle, documents_only=True)) as app:
+            return await recover_account_switch(context, serial, bundle, app)
 
 
 async def import_account_backup(context, serial, bundle, content, note='',
                                expect_current_sha=None, expect_content_sha=None):
-    content = _account_content(content)
+    content = parse_account_backup(content)['content']
     game_bundle(bundle)
     from pymobiledevice3.services.house_arrest import HouseArrestService
     async with connect(serial) as client:
@@ -875,6 +948,7 @@ async def backup_before_install(context, serial, bundle):
 
 
 async def verify_install(context, serial, bundle, *, require_backup=False):
+    require_resolved_switch(context, serial, bundle)
     from pymobiledevice3.services.house_arrest import HouseArrestService
     import json
     async with connect(serial) as client:

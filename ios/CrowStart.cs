@@ -14,8 +14,8 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("乌鸦服 iPhone 与 iPad 安装向导")]
-[assembly: AssemblyVersion("0.4.3.0")]
-[assembly: AssemblyFileVersion("0.4.3.0")]
+[assembly: AssemblyVersion("0.4.4.0")]
+[assembly: AssemblyFileVersion("0.4.4.0")]
 
 class CrowStart
 {
@@ -58,7 +58,7 @@ class CrowStart
                 else throw new ArgumentException("Unknown argument");
             }
             string root = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-            report["launcher_version"] = "0.4.3";
+            report["launcher_version"] = "0.4.4";
             report["windows_version"] = Environment.OSVersion.Version.ToString();
             report["os_is_64_bit"] = Environment.Is64BitOperatingSystem;
             report["device_or_network_operations"] = 0;

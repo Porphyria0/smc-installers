@@ -86,6 +86,17 @@ class FakeAfc:
     async def fclose(self, handle):
         del self.handles[handle]
 
+    async def link(self, source, target, type_):
+        if int(type_) != 1:
+            raise AssertionError('only hard links are safe for publishing')
+        if await self.exists(target):
+            raise FileExistsError(target)
+        self.files[target] = self.files[source]
+
+    async def rm_single(self, path):
+        del self.files[path]
+        return True
+
     async def rename(self, source, target):
         if self.fail_activation and 'staging' in source and target == '/Documents/extend':
             raise OSError('synthetic activation failure')

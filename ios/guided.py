@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -58,10 +59,7 @@ MANUAL_RENEWAL=(
     '② 打开续签工具 SideStore →「我的应用（My Apps）」，点游戏右侧的天数或「全部刷新（Refresh All）」，等刷新明确成功。'
 )
 
-ILOADER_LOGIN_TIP=(
-    core.LOGIN_HINT_SHORT
-    + '\n也可以单独下载官方新版 iloader 使用（不要直接覆盖本包 tools 里的文件，否则摘要校验不通过）。'
-)
+ILOADER_LOGIN_TIP=core.LOGIN_HINT_SHORT
 
 STORE_INSTALL_HELP=(
     '配对或连接异常：导入本机的 RemotePairing-Only.mobiledevicepairing，设为 Preferred，'
@@ -224,7 +222,7 @@ def window_style(root):
 
 
 class Guide:
-    def __init__(self,root,auto_probe=True,show_first_run=True,auto_update=True):
+    def __init__(self,root,auto_probe=True,show_first_run=True,auto_update=True,automatic_checks=True):
         self.root=root
         root.title(f'乌鸦服 · iPhone / iPad 安装向导 {core.VERSION} · 原创 {core.ORIGINAL_AUTHOR} · 修改 {core.MODIFIERS}')
         window_style(root)
@@ -297,7 +295,8 @@ class Guide:
         self._account_dialog=None
         self._account_dialog_open=False
         self._auto_probe_enabled=bool(auto_probe)
-        self._auto_update_enabled=bool(auto_update)
+        self._automatic_checks=bool(automatic_checks)
+        self._auto_update_enabled=bool(auto_update and automatic_checks)
         self._update_dialog=None
         self._update_state=None
         self.device_state={'state':'probing'}
@@ -433,7 +432,11 @@ class Guide:
         if self.busy:
             self.status.set('本步仍在运行。可点「停止当前步骤」，等它结束后再返回首页。')
             return
-        self.loader_temp_parent=None;self.loader_temp_process=None;self.loader_process=None
+        # Process handles belong to this wizard, not to the current install route.
+        self._device_probe_seq=getattr(self,'_device_probe_seq',0)+1
+        self._device_probe_pending=False
+        self._profile_serial=''
+        self.device_state={'state':'probing'}
         self.clear_notice()
         self.session=Session(self.session.directory)
         self.before=set()
@@ -603,7 +606,7 @@ class Guide:
                            anchor='w',fill='#6fd7ea',font=(Y,9))
         # right side: chips + credits + links
         rx=W-18
-        for text,color in (('v0.4.3','#7e95ab'),('iLoader '+core.current_loader_version(),CYAN),('修订版 r12',ORANGE_HOT)):
+        for text,color in (('v'+core.VERSION,'#7e95ab'),('iLoader '+core.current_loader_version(),CYAN),('修订版 r13',ORANGE_HOT)):
             tid=canvas.create_text(rx-10,19,text=text,anchor='e',fill=color,font=(L,9,'bold'))
             bb=canvas.bbox(tid);left=bb[0]-10
             poly=canvas.create_polygon(self._chamfer(left,10,rx,29,4),fill='#16283a',outline=color,width=1)
@@ -708,7 +711,7 @@ class Guide:
             return text
 
     def _schedule_device_tick(self,delay=350):
-        if not getattr(self,'_auto_probe_enabled',False):return
+        if not getattr(self,'_auto_probe_enabled',False) or not self._automatic_checks:return
         try:
             if getattr(self,'_device_tick_after',None) is not None:
                 self.root.after_cancel(self._device_tick_after)
@@ -732,13 +735,17 @@ class Guide:
         try:self._device_tick_after=self.root.after(1800 if active else 1400,self._device_tick)
         except tk.TclError:pass
 
-    async def _probe_device_async(self):
+    async def _probe_device_async(self,selected=''):
         try:
             serials=await asyncio.wait_for(device.devices(),timeout=2.8)
         except Exception:
             return {'state':'none'}
         if not serials:return {'state':'none'}
-        serial=serials[0]
+        if selected and selected not in serials:
+            return {'state':'missing','count':len(serials)}
+        if not selected and len(serials)>1:
+            return {'state':'multiple','count':len(serials)}
+        serial=selected or serials[0]
         try:
             info=await asyncio.wait_for(device.device_overview(serial),timeout=5.0)
         except Exception:
@@ -754,14 +761,17 @@ class Guide:
         # discarded so switching to another device can never show the previous one.
         self._device_probe_seq=getattr(self,'_device_probe_seq',0)+1
         seq=self._device_probe_seq
+        selected=self.session.serial
+        self._device_probe_active=seq
         while True:
             try:self._device_queue.get_nowait()
             except queue.Empty:break
         def work():
-            try:result=asyncio.run(self._probe_device_async())
+            try:result=asyncio.run(self._probe_device_async(selected))
             except Exception:result={'state':'none'}
             if isinstance(result,dict):
                 result['_seq']=seq
+                result['_requested']=selected
             self._device_queue.put(result)
         core.start_worker(work)
         try:self._device_collect_after=self.root.after(120,self._collect_device_probe)
@@ -770,35 +780,40 @@ class Guide:
     def _collect_device_probe(self):
         self._device_collect_after=None
         if not self._device_probe_running:return
-        try:result=self._device_queue.get_nowait()
-        except queue.Empty:
-            if time.time()>self._device_probe_deadline:
-                self._device_probe_running=False
-                if self.device_state.get('state')=='probing':self.device_state={'state':'none'}
-                self._refresh_device_ui()
-                return
-            try:self._device_collect_after=self.root.after(100,self._collect_device_probe)
-            except tk.TclError:pass
-            return
-        self._device_probe_running=False
         latest=getattr(self,'_device_probe_seq',0)
-        if isinstance(result,dict):
-            seq=result.get('_seq',0)
-            if seq and seq<latest:
-                # a stale answer from an earlier request: drop it and let the newer
-                # request's result (or the next tick) drive the display
+        active=getattr(self,'_device_probe_active',latest)
+        while True:
+            try:result=self._device_queue.get_nowait()
+            except queue.Empty:
+                if time.time()>self._device_probe_deadline:
+                    result={'state':'none','_seq':active}
+                    break
+                try:self._device_collect_after=self.root.after(100,self._collect_device_probe)
+                except tk.TclError:pass
                 return
-            result.pop('_seq',None)
+            if not isinstance(result,dict):result={'state':'none'}
+            # A worker can finish after its deadline and after the next request starts.
+            if result.get('_seq',active)<active and hasattr(self,'_device_probe_active'):continue
+            break
+        self._device_probe_running=False
+        self._device_probe_active=0
+        seq=result.pop('_seq',active)
+        selected=result.pop('_requested',self.session.serial)
+        if seq==latest and selected==self.session.serial:
             self.device_state=result
-        else:
-            self.device_state={'state':'none'}
-        self._refresh_device_ui()
+            self._profile_serial=selected
+            if selected and isinstance(self.snapshot,dict):
+                self.snapshot['overview']=dict(result) if result.get('state')=='connected' else None
+            self._refresh_device_ui()
+        if getattr(self,'_device_probe_pending',False):
+            self._device_probe_pending=False
+            self._start_device_probe()
 
     def _device_probe_now(self,manual=False):
-        if not getattr(self,'_auto_probe_enabled',False) or self._device_probe_running:
-            # A refresh while a probe is in flight re-arms nothing but must NOT let the
-            # older answer win; bump the sequence so it gets discarded on arrival.
-            if self._device_probe_running and manual:
+        if not getattr(self,'_auto_probe_enabled',False):return
+        if self._device_probe_running:
+            if manual:
+                self._device_probe_pending=True
                 self._device_probe_seq=getattr(self,'_device_probe_seq',0)+1
             return
         if self.device_state.get('state')!='connected':
@@ -836,11 +851,16 @@ class Guide:
             ev=self._device_eval(state);color=GREEN;accent=self._device_level_color(ev['overall'])
             line1=f"设备已连接  ·  {state.get('model') or state.get('name') or 'iPhone / iPad'}"
             ios=state.get('ios') or '未知';chip=state.get('chip') or '—';ram=state.get('ram_gb')
-            free=state.get('free_bytes') or 0;total=state.get('total_bytes') or 0;bat=state.get('battery')
+            free=state.get('free_bytes');total=state.get('total_bytes') or 0;bat=state.get('battery')
             parts=[f'iOS/iPadOS {ios}',str(chip),(f'{ram:g}GB 内存' if ram else '内存未识别'),
-                   (f'{total/device.GIB:.0f}GB · 可用 {free/device.GIB:.1f}GB' if total and free else (f'可用 {free/device.GIB:.1f}GB' if free else '储存未识别'))]
+                   (f'{total/device.GIB:.0f}GB · 可用 {free/device.GIB:.1f}GB' if total and free is not None else (f'可用 {free/device.GIB:.1f}GB' if free is not None else '储存未识别'))]
             if bat is not None:parts.append(f'电池 {bat}%'+(' 充电中' if state.get('charging') else ''))
             line2=' · '.join(parts);badge=ev['short'];action='查看详情 >>'
+        elif kind=='multiple':
+            color=GOLD;accent=GOLD
+            line1='已连接多台设备'
+            line2='进入安装流程后，点「检测设备」选择要安装的那台。'
+            badge='待选择'
         elif kind=='untrusted':
             color=GOLD;accent=GOLD
             line1='已发现手机  ·  尚未解锁或未信任'
@@ -917,7 +937,7 @@ class Guide:
             st=ev['storage'];scol=self._device_level_color(st['level'])
             canvas.create_polygon(self._chamfer(16,sy,W-16,sy+sh,6),fill='#0f1c2a',outline='#22405a',width=1)
             need_line=f"下载/安装空间：需要约 {st['need_bytes']/device.GIB:.1f} GB（建议预留 {st['rec_free_bytes']/device.GIB:.0f} GB）"
-            if st['free_bytes']:need_line+=f"  ·  当前可用 {st['free_bytes']/device.GIB:.1f} GB"
+            if st['free_bytes'] is not None:need_line+=f"  ·  当前可用 {st['free_bytes']/device.GIB:.1f} GB"
             canvas.create_text(28,sy+line1_dy,text=self._fit_text(need_line,tkfont.Font(family=Y,size=9,weight='bold'),W-70),anchor='w',fill='#cfe2f2',font=(Y,9,'bold'))
             canvas.create_text(28,sy+line2_dy,text=self._fit_text(st['text'],tkfont.Font(family=Y,size=9,weight='bold'),W-70),anchor='w',fill=scol,font=(Y,9,'bold'))
             canvas.create_text(18,foot_y,text='只读 USB 检测 · 不会安装或修改手机 · 芯片/内存按机型表估算',anchor='w',fill=MUTED,font=(Y,8))
@@ -930,7 +950,11 @@ class Guide:
         else:
             cx,cy=26,24;head_y=24;desc_y=48;req_title_y=78;req_line_y=98;note_y=120;foot_y=H-11;head_size=12
         canvas.create_oval(cx-9,cy-9,cx+9,cy+9,outline=accent,width=1);canvas.create_oval(cx-4,cy-4,cx+4,cy+4,fill=accent,outline='')
-        if kind=='untrusted':
+        if kind=='multiple':
+            head='已连接多台设备';desc='点下方「检测设备」，再选择你自己的那台设备。'
+        elif kind=='missing':
+            head='原设备已断开';desc='重新接好原设备，或点「检测设备」重新选择。'
+        elif kind=='untrusted':
             head='已发现手机，但还没解锁或信任';desc='解锁屏幕，在手机上点「信任」并输入锁屏密码；保持数据线连接，这里会自动显示配置对比。'
         elif kind=='probing':
             head='正在检测手机连接…';desc='只读 USB 检测；连接并信任后会自动显示手机配置，并与最低配置对比。'
@@ -959,10 +983,12 @@ class Guide:
         canvas.create_polygon(self._chamfer(0,0,W,H,7),fill='#0e1a27',outline=HOME_LINE,width=1)
         if kind=='connected':
             ev=self._device_eval(state);col=self._device_level_color(ev['overall'])
-            text=f"设备体检：{ev['short']}  ·  {ev['storage']['short']}（可用 {ev['storage']['free_bytes']/device.GIB:.1f} GB）  ·  点击查看设备详情与最低配置对比"
+            free=ev['storage']['free_bytes']
+            amount=f'（可用 {free/device.GIB:.1f} GB）' if free is not None else ''
+            text=f"设备体检：{ev['short']}  ·  {ev['storage']['short']}{amount}  ·  点击查看设备详情与最低配置对比"
         else:
             col=GOLD if kind=='untrusted' else '#6f879d'
-            text='设备已连接  ·  点击查看设备详情与最低配置对比'
+            text='正在重新检测所选设备…' if kind=='probing' else '无法读取所选设备，请确认连接、解锁并重新检测'
         cy=H/2
         canvas.create_oval(16,cy-5,26,cy+5,fill=col,outline='')
         canvas.create_text(36,cy,text=self._fit_text(text,tkfont.Font(family=Y,size=9),W-140),anchor='w',fill='#dcebf7',font=(Y,9))
@@ -974,7 +1000,7 @@ class Guide:
         win=getattr(self,'device_window',None)
         if win is not None and win.window.winfo_exists():
             win.update(self.device_state,manifest);win.window.lift();return
-        self.device_window=DeviceDetailsWindow(self.root,self.device_state,manifest,on_refresh=self._device_probe_now)
+        self.device_window=DeviceDetailsWindow(self.root,self.device_state,manifest,on_refresh=lambda:self._device_probe_now(manual=True))
 
     # ---------- mecha click feedback (click-through HUD overlay) ----------
     FX_KEY='#010203'
@@ -1608,7 +1634,12 @@ class Guide:
             # The manual read is authoritative for this screen; invalidate any probe
             # still in flight so a late answer cannot replace what we are about to show.
             self._device_probe_seq=getattr(self,'_device_probe_seq',0)+1
-            self.device_state={'state':'connected',**overview}
+            self._profile_serial=self.session.serial
+            self.device_state={**overview,'state':'connected'}
+        else:
+            self._profile_serial=''
+            self.device_state={'state':'none'}
+        self._refresh_device_ui()
         self.screen('choose','已找到：'+str(result['name'])+'（iOS/iPadOS '+str(result['os'])+'）',
                     '请确认这是你自己的设备。\n'+(('还没检测到全能签安装的游戏。请核对应用标识，或点「全能签与账号指南」查看安装步骤。'
                     if self.session.external_signing else
@@ -1646,15 +1677,13 @@ class Guide:
 
     def confirm_device(self):
         game=''
-        # Use the very profile the strip/details window is showing so the confirmation
-        # can never disagree with what the user is looking at.
-        overview=None
-        state=getattr(self,'device_state',None)
-        if isinstance(state,dict) and state.get('state')=='connected' and state.get('product_type'):
-            overview=state
-        elif isinstance(getattr(self,'snapshot',None),dict):
-            candidate=self.snapshot.get('overview')
-            if isinstance(candidate,dict):overview=candidate
+        overview=getattr(self,'device_state',None)
+        if isinstance(overview,dict):
+            if getattr(self,'_device_probe_running',False) and getattr(self,'_device_probe_active',0)==getattr(self,'_device_probe_seq',-1):
+                raise core.SetupError('正在重新检测设备。请等检测完成后再继续。')
+            if (overview.get('state')!='connected' or getattr(self,'_device_probe_pending',False)
+                    or getattr(self,'_profile_serial',self.session.serial)!=self.session.serial):
+                raise core.SetupError('请连接、解锁并信任所选设备，再点「重新检测设备」确认。')
         if isinstance(overview,dict):
             ev=device.evaluate_device(overview,self._manifest_cached())
             if ev['overall']=='fail':
@@ -1697,25 +1726,25 @@ class Guide:
         if log is not None:self.append(f'iLoader {core.current_loader_version()} 已启动')
         self.show_notice(f'iLoader {core.current_loader_version()} 已打开。'+ILOADER_LOGIN_TIP)
 
+    def _loader_running(self):
+        return any(proc is not None and proc.poll() is None for proc in
+                   (getattr(self,'loader_process',None),getattr(self,'loader_temp_process',None)))
+
     def open_loader(self,ipa=None):
+        if self._loader_running():
+            self.status.set('iLoader 已打开，请切回现有窗口。')
+            self.loader_launched()
+            return
         context=self.context()
         if self.loader_temp_parent is None:
-            if self.loader_process is not None and self.loader_process.poll() is None:
-                self.status.set(f'iLoader {core.current_loader_version()} 已打开，请切回已有窗口。')
-                self.loader_launched()
-                return
             self.loader_process=platform_tools.launch_loader(context)
         else:
-            if self.loader_temp_process is not None and self.loader_temp_process.poll() is None:
-                self.status.set('iLoader 已打开，请切回现有窗口。')
-                self.loader_launched()
-                return
             self.loader_temp_process=platform_tools.launch_loader(
                 context,self.loader_temp_parent,ipa_bytes=ipa.stat().st_size if ipa else None)
         self.loader_launched()
 
     def choose_loader_temp(self,ipa):
-        if self.loader_temp_process is not None and self.loader_temp_process.poll() is None:
+        if self._loader_running():
             raise core.SetupError('iLoader 仍在运行，请先完全退出，再重新选择临时目录。')
         if not messagebox.askokcancel('iLoader 提示磁盘空间不足（错误 112）',
             '解包要用 Windows 临时盘的空间。即使 IPA 放在别的盘，原来的临时盘也可能已满。\n'
@@ -1745,13 +1774,11 @@ class Guide:
         def ready(ipa):
             existing=bool(self.session.game)
             self.screen('sign','电脑续签  /  用 iLoader '+core.current_loader_version()+' 覆盖安装' if renewing else '3 / 6  在 iLoader '+core.current_loader_version()+' 中安装游戏',
-                        ('① 在 iLoader 登录原苹果账户，完成验证。选择同一台设备。\n' if existing else
-                         '① 在 iLoader 亲自登录自己的苹果账户，完成验证。选择同一台设备。\n')+
-                        '② 点「导入安装包（Import IPA）」，在文件名框按 Ctrl+V 粘贴路径，再点打开。\n'
-                        +('③ 保持原来的完整应用标识（包括后缀），不要先卸载。原标识为\n'+self.session.game+'\n' if existing else
-                          '③ 保持默认应用标识，不要开启多开。\n')+
-                        '等 iLoader 明确显示安装成功，再回到本窗口点下方按钮，检查设备上的游戏。\n'
-                        '提示：'+core.LOGIN_HINT_SHORT+' 启动后会显示黄色提醒。',
+                        ('① 登录原苹果账户，完成验证，选择同一台设备。\n' if existing else
+                         '① 亲自登录自己的苹果账户，完成验证，选择同一台设备。\n')+
+                        '② 点「导入安装包（Import IPA）」，按 Ctrl+V 粘贴路径，点「打开」。\n'
+                        +('③ 保留原游戏，完整应用标识须与下面一致。\n'+self.session.game if existing else
+                          '③ 保持默认应用标识，不要开启多开。'),
                         'iLoader 已显示安装成功，检查并继续',self.verify_game)
             self.small('重新复制游戏路径',lambda:self.clipboard(ipa))
             self.small('重新打开 iLoader',lambda:self.open_loader(ipa))
@@ -1995,9 +2022,12 @@ class Guide:
         else:messagebox.showinfo('按当前步骤操作','先完成屏幕上的当前一步；遇到错误保留完整提示。')
 
     def user_manual(self):
-        path=core.package_root()/'使用说明.txt'
-        if path.is_file():os.startfile(path)
-        else:messagebox.showinfo('还没有使用说明','请确认“使用说明.txt”和本程序在同一个文件夹里；也可以直接看「随包说明」。')
+        base=core.package_root()
+        for path in (base/'docs'/'使用说明.txt',base/'使用说明.txt'):
+            if path.is_file():
+                os.startfile(path)
+                return
+        messagebox.showinfo('还没有使用说明','请完整解压安装包，确认 docs 文件夹里有「使用说明.txt」。')
 
     def backups(self):
         path=self.private/'private-backups'
@@ -2023,7 +2053,7 @@ class Guide:
             self.root.after(520,self.show_update_dialog);return
         win=getattr(self,'_update_dialog',None)
         if win is not None and win.window.winfo_exists():
-            win.window.lift();win.refresh();return
+            win.window.lift();win.check();return
         self._update_dialog=UpdateDialog(self)
 
     def _auto_check_updates(self):
@@ -2040,8 +2070,8 @@ class Guide:
                 available.append(f"安装器 {app.get('current')} → {app.get('latest')}")
             if loader.get('available'):
                 available.append(f"iLoader {loader.get('current')} → {loader.get('latest')}")
-            if available:
-                self.show_notice('发现新版本：' + '；'.join(available) + '。点右上角「检查更新」下载并安装。')
+            if available and self.stage=='intro' and not self.busy:
+                self.show_notice('发现新版本：' + '；'.join(available) + '。点右上角「检查更新」查看下载入口。')
             elif result.get('errors'):
                 # silent on auto-check network problems; the manual dialog will explain
                 pass
@@ -2053,17 +2083,13 @@ class Guide:
         """Run work() off-thread with GC disabled, marshal the result back onto Tk."""
         out=queue.Queue()
         def guarded():
-            import gc
-            enabled=gc.isenabled();gc.disable()
             try:
                 value=work()
             except Exception as exc:
                 out.put(('error',exc))
             else:
                 out.put(('ok',value))
-            finally:
-                if enabled:gc.enable()
-        threading.Thread(target=guarded,daemon=True).start()
+        core.start_worker(guarded)
         def pump():
             try:
                 status,value=out.get_nowait()
@@ -2093,6 +2119,10 @@ class Guide:
             self.status.set('正在停止，保留旧游戏、资源和备份；当前短事务结束后返回。')
 
     def close(self):
+        dialog=getattr(self,'_account_dialog',None)
+        if dialog is not None and dialog.pending:
+            dialog._set_message('正在处理账号文件，请等待核对完成后再关闭向导。','warn')
+            return
         first=getattr(self,'first_run_window',None)
         if first is not None:
             try:
@@ -2173,7 +2203,7 @@ class AccountSwitchDialog:
         self.bridge_btn.pack(side='left',padx=(8,0))
         self.close_btn=ttk.Button(bottom,text='关闭',command=self.close,style='Acct.TButton')
         self.close_btn.pack(side='right')
-        tk.Label(bottom,text='关闭窗口不会删除任何备份；只有点「确认切换」才会改动手机上的账号。',
+        tk.Label(bottom,text='关闭窗口会保留备份。导入、导回或恢复前，请核对设备和游戏。',
                  bg=self.BG,fg='#5b7388',font=('Microsoft YaHei UI',9)).pack(side='right',padx=(0,10))
         body=tk.Frame(win,bg=self.BG,padx=16,pady=8)
         body.pack(fill='both',expand=True)
@@ -2284,7 +2314,14 @@ class AccountSwitchDialog:
         else:
             self.device_var.set('已选：'+onboarding.choice_label(row)+'\n'+onboarding.sharing_hint(row))
             self.hint.configure(fg='#0b6b55')
+            if self._needs_recovery():
+                self._set_message(device.PENDING_MESSAGE,'warn')
         self._refresh_controls()
+
+    def _needs_recovery(self):
+        row=self._selected_row()
+        return bool(row and self.serial and device.pending_in(
+            self.guide.private/'private-backups',self.serial,row['CFBundleIdentifier']))
 
     def _undo_record_usable(self):
         """True only while the bound switch record still matches the selection and disk."""
@@ -2295,7 +2332,7 @@ class AccountSwitchDialog:
         try:
             if not Path(prev.get('path','')).is_file():
                 return False
-            if device.account_digest(Path(prev['path']).read_bytes())!=prev.get('sha256'):
+            if device.account_digest(device.read_backup_bytes(prev['path']))!=prev.get('sha256'):
                 return False
         except Exception:
             return False
@@ -2315,8 +2352,9 @@ class AccountSwitchDialog:
             ready=not busy and self._row_ready(self._selected_row()) and self._allow()
             state='normal' if ready else 'disabled'
             self.export_btn.configure(state=state)
-            self.import_btn.configure(state=state)
-            undo_ok=bool(not busy and self._allow() and self._undo_record_usable())
+            recovery=self._needs_recovery()
+            self.import_btn.configure(state=state,text='核对上次切换' if recovery else '选择备份并切换账号…')
+            undo_ok=bool(ready and not recovery and self._undo_record_usable())
             self.undo_btn.configure(state='normal' if undo_ok else 'disabled')
             self.folder_btn.configure(state='disabled' if busy else 'normal')
             self.bridge_btn.configure(state='disabled' if busy else 'normal')
@@ -2352,7 +2390,7 @@ class AccountSwitchDialog:
         def run():
             try:payload=worker()
             except core.SetupError as exc:result=('error',action,str(exc))
-            except Exception:result=('error',action,self._generic_error(action))
+            except (Exception,asyncio.CancelledError):result=('error',action,self._generic_error(action))
             else:result=('ok',action,payload)
             self.events.put(result)
         core.start_worker(run)
@@ -2364,7 +2402,7 @@ class AccountSwitchDialog:
             return '检测失败。请确认只连接一台已解锁并信任电脑的 iPhone / iPad，并且已安装随包版本的乌鸦服。'
         if action=='export':
             return '导出失败。请确认保存位置可写、手机已解锁、连接稳定，并且游戏已安装过。'
-        return '导入失败。请确认手机已解锁、连接稳定、游戏已完全关闭；手机上的原账号没有被覆盖。'
+        return '账号切换未能确认。请保持游戏关闭，重新连接设备并检测原游戏，先核对手机文件和电脑备份。'
 
     def _context(self,serial):
         directory=self.guide.session.directory
@@ -2399,7 +2437,9 @@ class AccountSwitchDialog:
         else:
             self.choice.set('')
         self._selection()
-        if len(self.rows)==1:
+        if self._needs_recovery():
+            self._set_message(device.PENDING_MESSAGE,'warn')
+        elif len(self.rows)==1:
             self._set_message('设备已连接，并检测到 1 份游戏。确认上方游戏无误后，点左侧「导出当前账号备份…」或右侧「选择备份并切换账号…」。','info')
         else:
             self._set_message(f'设备已连接，共检测到 {len(self.rows)} 份游戏。请先在上方列表选择要操作的那一份，再导出或导入账号备份。','info')
@@ -2427,16 +2467,29 @@ class AccountSwitchDialog:
             async def task():
                 return await asyncio.wait_for(device.export_account_backup(context,serial,bundle),timeout=30)
             rowdata=asyncio.run(task())
-            data=rowdata['backup'];out=Path(path);temp=out.with_name(out.name+'.part')
+            data=rowdata['backup'];out=Path(path)
+            # An existing .part can belong to the player or another wizard.
+            stream=tempfile.NamedTemporaryFile(dir=out.parent,prefix='.crow-',suffix='.json.part',delete=False)
+            temp=Path(stream.name)
             try:
-                temp.write_bytes(data)
-                if temp.read_bytes()!=data:raise core.SetupError('写入备份文件后校验失败，请检查磁盘空间后重试。')
-                os.replace(temp,out)
-            finally:
+                with stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if device.read_backup_bytes(temp)!=data:
+                    raise core.SetupError('写入备份文件后校验失败，请检查磁盘空间后重试。')
                 try:
-                    if temp.exists():temp.unlink()
-                except OSError:pass
-            if out.read_bytes()!=data:raise core.SetupError('备份文件写入后读回不一致，请换一个保存位置重试。')
+                    if os.name=='nt':
+                        # Windows rename refuses an existing destination atomically.
+                        os.rename(temp,out)
+                    else:
+                        os.link(temp,out)
+                except FileExistsError:
+                    raise core.SetupError('这里已有同名文件。请换一个文件名，保留原备份。') from None
+            finally:
+                temp.unlink(missing_ok=True)
+            if device.read_backup_bytes(out)!=data:
+                raise core.SetupError('备份文件写入后读回不一致，请换一个保存位置重试。')
             return {'path':str(out),'size':rowdata['size'],'sha256':rowdata['sha256']}
         self.last_export_dir=str(Path(path).parent)
         self._start('export','正在从手机读取当前账号并生成备份，请保持解锁和连接…',work)
@@ -2454,7 +2507,7 @@ class AccountSwitchDialog:
             size=path.stat().st_size
             if size<=0 or size>device.ACCOUNT_BACKUP_FILE_LIMIT:
                 raise core.SetupError('备份文件为空或过大，不是本安装器导出的账号备份。')
-            raw=path.read_bytes()
+            raw=device.read_backup_bytes(path)
         except OSError:
             messagebox.showerror('无法读取备份文件','无法读取这个文件。请确认它还在原来的位置，并且没有被其他程序占用。',parent=self.window)
             return None
@@ -2475,6 +2528,9 @@ class AccountSwitchDialog:
             self._set_message('请先检测并选择一个与随包版本匹配、且已开启文件共享的游戏。','warn');return
         if not self._allow():
             self._set_message('请先等待主窗口当前步骤结束，再导入账号备份。','warn');return
+        if self._needs_recovery():
+            self._recover(self.serial,row['CFBundleIdentifier'])
+            return
         open_options=dict(parent=self.window,title='选择账号备份文件（smc_login.json）',
             filetypes=[('账号备份 smc_login.json','*'+device.ACCOUNT_BACKUP_SUFFIX),('所有文件','*.*')])
         if self.last_export_dir:open_options['initialdir']=self.last_export_dir
@@ -2494,6 +2550,21 @@ class AccountSwitchDialog:
         if not messagebox.askyesno('确认切换账号','\n'.join(lines),default=messagebox.NO,parent=self.window):return
         self._run_import(self.serial,row['CFBundleIdentifier'],parsed['content'],Path(file).name,undo=False)
 
+    def _recover(self,serial,bundle):
+        if not messagebox.askyesno('核对上次切换',
+            '请先完全关闭游戏。将核对当前设备上的这份游戏：\n'+bundle+
+            '\n若正式文件缺失且找到已核实的原账号，将把它放回原位。'
+            '如果新账号已写好，将补齐电脑记录。不会覆盖其他账号。继续吗？',
+            parent=self.window,default=messagebox.NO):
+            return
+        def work():
+            context=self._context(serial)
+            async def task():
+                return await asyncio.wait_for(device.reconnect_account_switch(context,serial,bundle),timeout=35)
+            with core.exclusive_directory(context.directory):
+                return asyncio.run(task())
+        self._start('recover','正在核对上次切换，请保持手机连接并解锁…',work)
+
     def _run_import(self,serial,bundle,content,note,undo=False,expect_current_sha=None,expect_content_sha=None):
         def work():
             context=self._context(serial)
@@ -2502,7 +2573,8 @@ class AccountSwitchDialog:
                     device.import_account_backup(context,serial,bundle,content,note=note,
                         expect_current_sha=expect_current_sha,expect_content_sha=expect_content_sha),
                     timeout=45)
-            return asyncio.run(task())
+            with core.exclusive_directory(context.directory):
+                return asyncio.run(task())
         title=('正在把切换前的账号导回手机，请保持解锁和连接…' if undo
                else '正在备份当前账号并写入所选备份，请保持解锁和连接…')
         self._start('undo' if undo else 'import',title,work)
@@ -2542,6 +2614,8 @@ class AccountSwitchDialog:
     def undo(self):
         if self.pending:return
         rec=self.last_switch
+        if self._needs_recovery():
+            self._set_message(device.PENDING_MESSAGE,'warn');return
         if not self._undo_record_usable():
             messagebox.showinfo('没有可导回的账号',
                 '当前没有可导回的切换前账号备份，或所选游戏与刚才切换的游戏不一致。\n'
@@ -2552,8 +2626,8 @@ class AccountSwitchDialog:
             self._set_message('请先等待主窗口当前步骤结束，再导回账号。','warn');return
         prev=rec['previous']
         try:
-            content=Path(prev['path']).read_bytes()
-        except OSError:
+            content=device.read_backup_bytes(prev['path'])
+        except (OSError,core.SetupError):
             messagebox.showerror('无法读取切换前备份','切换前的账号备份文件读取失败，请重新导入之前导出的备份文件。',parent=self.window)
             return
         if device.account_digest(content)!=prev.get('sha256'):
@@ -2599,6 +2673,12 @@ class AccountSwitchDialog:
                     elif action=='export':self._export_done(payload)
                     elif action=='import':self._import_done(payload,undo=False)
                     elif action=='undo':self._import_done(payload,undo=True)
+                    elif action=='recover':
+                        if payload['state']=='committed':
+                            self._import_done(payload['result'])
+                        else:
+                            self.last_switch=None
+                            self._set_message(payload['message'],'ok')
                 except Exception:
                     self._set_message('处理结果时出现问题，请关闭本窗口后重试。','error')
                 self._refresh_controls()
@@ -2886,17 +2966,16 @@ class DeviceDetailsWindow:
             grid = tk.Frame(card, bg=CARD)
             grid.pack(fill='x', padx=12, pady=(2, 10))
             total = state.get('total_bytes') or 0
-            free = state.get('free_bytes') or 0
-            used = state.get('used_bytes') or (max(0, total - free) if total and free else 0)
-            storage = (f'{total / device.GIB:.0f} GB · 可用 {free / device.GIB:.1f} GB') if total and free else (
-                f'可用 {free / device.GIB:.1f} GB' if free else '未识别')
+            free = state.get('free_bytes')
+            storage = (f'{total / device.GIB:.0f} GB · 可用 {free / device.GIB:.1f} GB') if total and free is not None else (
+                f'可用 {free / device.GIB:.1f} GB' if free is not None else '未识别')
             battery = ('未识别' if state.get('battery') is None else
                        f"{state.get('battery')}%" + (' · 充电中' if state.get('charging') else ' · 未充电'))
             region = state.get('region') or '—'
             dtype = state.get('device_class') or '—'
             pairs = [
                 ('设备名称', state.get('name') or '—'), ('机型 / 型号', model), ('机型标识', state.get('product_type') or '—'),
-                ('芯片（估算）', state.get('chip') or '未识别'), ('运行内存（估算）', (f"{float(state.get('ram_gb')):g} GB" if state.get('ram_gb') else '未识别')),
+                ('芯片（估算）', state.get('chip') or '未识别'), ('运行内存（估算）', (state.get('ram_text') or (f"{float(state.get('ram_gb')):g} GB" if state.get('ram_gb') else '未识别'))),
                 ('系统版本', ('iOS/iPadOS ' + str(state.get('ios') or '—') + (('（' + str(state.get('build')) + '）') if state.get('build') else ''))),
                 ('电池电量', battery), ('储存空间', storage), ('设备类型 / 区域', f'{dtype} · {region}'),
                 ('序列号（已隐藏）', state.get('serial_masked') or '—'), ('设备标识（已隐藏）', state.get('udid_masked') or '—'),
@@ -2936,7 +3015,7 @@ class DeviceDetailsWindow:
             box.pack(fill='x', padx=12, pady=(2, 10))
             line1 = f"游戏安装包 {st['ipa_bytes'] / device.GIB:.2f} GB  +  离线资源 {st['assets_bytes'] / device.GIB:.2f} GB  =  合计约 {st['need_bytes'] / device.GIB:.2f} GB"
             line2 = f"安全安装最低可用空间 ≥ {st['min_free_bytes'] / device.GIB:.1f} GB（含约 1.5 GB 解包/临时余量） · 建议预留 {st['rec_free_bytes'] / device.GIB:.0f} GB"
-            line3 = (f"手机当前可用 {st['free_bytes'] / device.GIB:.1f} GB  →  " if st['free_bytes'] else '') + st['text']
+            line3 = (f"手机当前可用 {st['free_bytes'] / device.GIB:.1f} GB  →  " if st['free_bytes'] is not None else '') + st['text']
             for text, color, bold in ((line1, '#cfe2f2', False), (line2, BODY, False), (line3, scol, True)):
                 tk.Label(box, text=text, bg=CARD, fg=color, font=('Microsoft YaHei UI', 9, 'bold' if bold else 'normal'),
                          anchor='w', justify='left', wraplength=700).pack(fill='x', pady=(0, 3))
@@ -2947,6 +3026,8 @@ class DeviceDetailsWindow:
         accent = GOLD if kind == 'untrusted' else (CYAN if kind == 'probing' else '#6f879d')
         if kind == 'untrusted':
             title, tip = '已发现手机，但还没解锁或信任', '解锁屏幕，在手机上点「信任」并输入锁屏密码；保持数据线连接，然后点「重新检测」。'
+        elif kind in ('missing','multiple'):
+            title, tip = '请确认所选设备', '接好原设备，或返回向导点「重新检测设备」重新选择。'
         elif kind == 'probing':
             title, tip = '正在检测手机连接…', '只读 USB 检测中；连接并信任后会自动显示配置、最低配置对比和空间评估。'
         else:
@@ -3007,7 +3088,7 @@ class DeviceDetailsWindow:
 
 
 class UpdateDialog:
-    """Check GitHub for installer / iLoader updates, download and replace local files."""
+    """Read-only version checks. The user chooses whether to open a fixed official page."""
     BG='#edf3f7'
     CARD='#ffffff'
     BORDER='#d5e2eb'
@@ -3044,11 +3125,12 @@ class UpdateDialog:
         bottom.pack(side='bottom',fill='x')
         self.check_btn=ttk.Button(bottom,text='检查更新',command=self.check,style='AcctSoft.TButton')
         self.check_btn.pack(side='left')
-        self.apply_btn=ttk.Button(bottom,text='下载并安装更新',command=self.apply,style='AcctPrimary.TButton')
-        self.apply_btn.pack(side='left',padx=(8,0))
+        self.downloads_btn=ttk.Button(bottom,text='打开下载汇总',style='AcctPrimary.TButton',
+            command=lambda:webbrowser.open(self.updater.DOWNLOAD_PAGE))
+        self.downloads_btn.pack(side='left',padx=(8,0))
         self.close_btn=ttk.Button(bottom,text='关闭',command=self.close,style='Acct.TButton')
         self.close_btn.pack(side='right')
-        tk.Label(bottom,text='更新只替换安装器与 iLoader 工具，不会动 game-files 里的游戏和资源。',
+        tk.Label(bottom,text='仅查版本。请单独解压新版，保留旧版和账号备份。',
                  bg=self.BG,fg='#5b7388',font=('Microsoft YaHei UI',9)).pack(side='right',padx=(0,10))
         body=tk.Frame(win,bg=self.BG,padx=16,pady=10)
         body.pack(fill='both',expand=True)
@@ -3058,12 +3140,10 @@ class UpdateDialog:
             frame=tk.Frame(body,bg=self.CARD,highlightthickness=1,highlightbackground=self.BORDER,padx=14,pady=10)
             frame.pack(fill='x',pady=(0,8))
             self.row_frames[key]=frame
-        self.message_var=tk.StringVar(value='点「检查更新」查询 GitHub 上的安装器本体和 iLoader 新版本。')
+        self.message_var=tk.StringVar(value=self.updater.AUTO_APPLY_BLOCKED_REASON)
         self.message=tk.Label(body,textvariable=self.message_var,bg=self.CARD,fg=self.BODY,
                               justify='left',anchor='nw',font=('Microsoft YaHei UI',10),wraplength=820)
         self.message.pack(fill='both',expand=True)
-        self.progress=ttk.Progressbar(body,maximum=1)
-        self.progress.pack(fill='x',pady=(8,0))
 
         self._render_rows()
         win.protocol('WM_DELETE_WINDOW',self.close)
@@ -3087,9 +3167,13 @@ class UpdateDialog:
             info=data.get(key) or {}
             tk.Label(frame,text=title,bg=self.CARD,fg=self.BODY,
                      font=('Microsoft YaHei UI',9,'bold')).pack(anchor='w')
-            current=info.get('current') or ('?' if key=='app' else core.current_loader_version())
+            current=info.get('current') or (core.VERSION if key=='app' else core.current_loader_version())
             latest=info.get('latest') or current
-            if info.get('error'):
+            if not info:
+                headline=f'当前 {current}   ·   等待查询'
+                color=self.BODY
+                detail='检查失败时仍可使用本地安装功能。'
+            elif info.get('error'):
                 headline=f'当前 {current}   ·   查询失败'
                 color=self.DANGER
                 detail=info.get('error')
@@ -3100,26 +3184,24 @@ class UpdateDialog:
             elif info.get('available'):
                 headline=f'当前 {current}   →   可更新到 {latest}'
                 color='#8a5300'
-                detail='在 GitHub 发现新版本。点下方「下载并安装更新」，或打开发布页查看说明。'
+                detail='可在官方发布页查看说明。请不要替换旧包中的单个文件。'
+            elif self.updater.is_newer(latest,current):
+                headline=f'当前 {current}   ·   发布页有 {latest}，未确认配套文件'
+                color=self.BODY
+                detail='请通过下方的官方发布页核对版本。'
             else:
                 headline=f'当前 {current}   ·   已是最新'
                 color=self.OK
                 detail='已经和 GitHub 上的最新 Release 一致。'
             tk.Label(frame,text=headline,bg=self.CARD,fg=color,anchor='w',
                      font=('Microsoft YaHei UI',13,'bold')).pack(anchor='w',pady=(2,2))
-            if info.get('notes'):
-                note=info['notes'].strip().splitlines()
-                preview='\n'.join(note[:4])
-                if len(note)>4:preview+='\n…'
-            else:
-                preview=detail
-            tk.Label(frame,text=preview,bg=self.CARD,fg=self.BODY,justify='left',anchor='w',
-                     font=('Microsoft YaHei UI',9),wraplength=780).pack(anchor='w')
-            if info.get('release_url'):
-                link=tk.Label(frame,text=info['release_url'],bg=self.CARD,fg='#1a6aa8',
-                              cursor='hand2',font=('Microsoft YaHei UI',9,'underline'))
-                link.pack(anchor='w',pady=(2,0))
-                link.bind('<Button-1>',lambda _e,url=info['release_url']:webbrowser.open(url))
+            tk.Label(frame,text=detail,bg=self.CARD,fg=self.BODY,justify='left',anchor='w',
+                     font=('Microsoft YaHei UI',9),wraplength=680).pack(anchor='w')
+            url=self.updater.RELEASE_PAGES[key]
+            link=tk.Label(frame,text=url,bg=self.CARD,fg='#1a6aa8',
+                          cursor='hand2',font=('Microsoft YaHei UI',9,'underline'))
+            link.pack(anchor='w',pady=(2,0))
+            link.bind('<Button-1>',lambda _e,url=url:webbrowser.open(url))
         self._refresh_controls()
 
     def _refresh_controls(self):
@@ -3127,20 +3209,9 @@ class UpdateDialog:
             busy=self.pending
             self.check_btn.configure(state='disabled' if busy else 'normal',
                                      text='正在检查…' if busy and self.busy_action=='check' else '检查更新')
-            self.apply_btn.configure(state='disabled' if busy or not self._can_apply() else 'normal')
-            self.close_btn.configure(state='disabled' if busy else 'normal')
+            self.close_btn.configure(state='normal')
         except tk.TclError:
             pass
-
-    def _can_apply(self):
-        if not getattr(self.updater,'AUTO_APPLY_ENABLED',True):
-            return False
-        data=self.result or {}
-        for key in ('app','iloader'):
-            info=data.get(key) or {}
-            if info.get('available') and info.get('ready') and not info.get('error'):
-                return True
-        return False
 
     # ----- actions -----
     def check(self):
@@ -3152,6 +3223,7 @@ class UpdateDialog:
         def work():
             return self.updater.check_all_updates()
         def ok(result):
+            if not self.window.winfo_exists():return
             self.pending=False
             self.busy_action=''
             self.result=result
@@ -3160,25 +3232,24 @@ class UpdateDialog:
             available=[k for k in ('app','iloader') if (result.get(k) or {}).get('available')]
             if available:
                 names='、'.join({'app':'安装器本体','iloader':'iLoader'}[k] for k in available)
-                if self._can_apply():
-                    self.message_var.set('发现新版本：'+names+'。点「下载并安装更新」开始下载。\n'
-                        '更新会先暂存并校验，替换后必须通过启动器原生校验，否则自动还原。')
-                else:
-                    self.message_var.set('发现新版本：'+names+'。\n'+
-                        (getattr(self.updater,'AUTO_APPLY_BLOCKED_REASON','')
-                         or '该版本缺少可信 SHA-256 摘要，已停用自动写入。')+'\n请点发布页链接手动下载。')
+                self.message_var.set('发现新版本：'+names+'。'+self.updater.AUTO_APPLY_BLOCKED_REASON)
                 self.message.configure(fg='#8a5300')
             elif result.get('errors'):
                 self.message_var.set('部分查询失败：' + result['errors'][0])
                 self.message.configure(fg=self.DANGER)
+            elif any(self.updater.is_newer(row.get('latest'),row.get('current'))
+                     for row in (result.get('app') or {},result.get('iloader') or {})):
+                self.message_var.set('未确认配套文件。请打开官方发布页查看详情。')
+                self.message.configure(fg=self.BODY)
             elif (result.get('app') or {}).get('missing_release'):
-                self.message_var.set('iLoader 已是最新。安装器本体的更新仓库尚未发布 GitHub Release，暂无可下载的更新包。')
+                self.message_var.set('安装器仓库尚无 GitHub 发布版本。请点「打开下载汇总」查看玩家安装包。')
                 self.message.configure(fg=self.BODY)
             else:
                 self.message_var.set('安装器本体和 iLoader 都已是最新版本。')
                 self.message.configure(fg=self.OK)
             self._refresh_controls()
         def bad(exc):
+            if not self.window.winfo_exists():return
             self.pending=False
             self.busy_action=''
             self.message_var.set('检查更新失败：' + str(exc))
@@ -3186,92 +3257,7 @@ class UpdateDialog:
             self._refresh_controls()
         self.guide._run_background(work, ok, bad)
 
-    def apply(self):
-        if self.pending:return
-        if not getattr(self.updater,'AUTO_APPLY_ENABLED',True):
-            self.message_var.set(getattr(self.updater,'AUTO_APPLY_BLOCKED_REASON','') or '自动写入当前不可用，请到发布页手动下载。')
-            self.message.configure(fg=self.DANGER);return
-        data=self.result or {}
-        targets=[]
-        for key,fn in (('app','安装器本体'),('iloader','iLoader')):
-            info=data.get(key) or {}
-            if info.get('available') and info.get('ready') and not info.get('error'):
-                targets.append((key,fn,info))
-        if not targets:
-            self.message_var.set('当前没有可安全安装的更新（缺少可信 SHA-256 摘要的包不会自动写入）。');return
-        names='、'.join(f'{fn} {info.get("latest")}' for _k,fn,info in targets)
-        if not messagebox.askyesno('确认下载并安装',
-                f'将从 GitHub 官方发布页下载并替换：\n· {names}\n\n'
-                '· 每个文件都核对发布方提供的 SHA-256 摘要，不符即停止。\n'
-                '· 替换范围只含安装器与 iLoader 工具；game-files 里的游戏、资源、'
-                '账号备份与私人文件不会改动。\n'
-                '· 替换前先备份到 updates 文件夹；替换后必须通过启动器原生校验，'
-                '不通过会自动还原，不会改写校验摘要来放行。\n'
-                '· 安装器本体更新后需要重启程序。现在继续吗？',
-                default=messagebox.NO,parent=self.window):
-            return
-        self.pending=True
-        self.busy_action='apply'
-        self.message_var.set('开始下载并安装更新，请保持网络连接…')
-        self.message.configure(fg=self.BODY)
-        self.progress.configure(value=0)
-        self._refresh_controls()
-        results=[]
-        def progress(done,total):
-            try:
-                if total:
-                    self.progress.configure(value=min(1,done/total))
-            except tk.TclError:
-                pass
-        def work():
-            import updater
-            out=[]
-            for key,_fn,info in targets:
-                if key=='iloader':
-                    out.append(updater.apply_iloader_update(info,progress=progress,
-                        log=lambda t:None))
-                else:
-                    out.append(updater.apply_app_update(info,progress=progress,
-                        log=lambda t:None))
-            return out
-        def ok(rows):
-            self.pending=False
-            self.busy_action=''
-            results.clear();results.extend(rows)
-            lines=['更新完成，并已通过启动器原生校验。']
-            for row in rows:
-                if row.get('kind')=='iloader':
-                    if row.get('runtime_updated'):
-                        lines.append(f"iLoader → {row.get('version')}，已替换：{', '.join(row.get('replaced') or [])}")
-                    else:
-                        # the launcher runtime is what actually runs; without it the
-                        # version on the device has NOT really been upgraded
-                        lines.append(f"iLoader 安装版已下载，但运行时未能从 MSI 解出，"
-                                     f"实际运行的仍是原 {core.current_loader_version()}，未完成升级。")
-                else:
-                    lines.append(f"安装器本体 → {row.get('version')}，已替换 {len(row.get('applied') or [])} 项")
-                    lines.append('请点右上角 × 关闭并重新打开安装器，使新版本生效。')
-            self.message_var.set('\n'.join(lines))
-            self.message.configure(fg=self.OK)
-            self.guide.show_notice('更新已安装：' + names + '。请重启安装器使新版本生效。')
-            self._refresh_controls()
-            self.result=None
-            self.guide._update_state=None
-        def bad(exc):
-            self.pending=False
-            self.busy_action=''
-            self.message_var.set('更新失败：' + str(exc))
-            self.message.configure(fg=self.DANGER)
-            self._refresh_controls()
-        self.guide._run_background(work, ok, bad)
-
-    def refresh(self):
-        self._render_rows()
-
     def close(self):
-        if self.pending:
-            messagebox.showinfo('正在更新','请等下载/安装结束后再关闭本窗口。',parent=self.window)
-            return
         try:
             self.window.grab_release()
         except tk.TclError:
@@ -3633,7 +3619,10 @@ def main():
         if args.result_file:
             with args.result_file.open('x',encoding='utf-8') as out:json.dump(result,out,ensure_ascii=False,indent=2)
         return
-    root=tk.Tk();Guide(root);root.mainloop()
+    root=tk.Tk()
+    # Offline startup leaves both manual controls and first-run guidance intact.
+    Guide(root,automatic_checks=os.environ.get('CROW_IOS_AUTO_CHECKS')!='0')
+    root.mainloop()
 
 
 if __name__=='__main__':main()

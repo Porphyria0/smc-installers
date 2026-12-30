@@ -1,5 +1,6 @@
 """Offline model/failure tests; never start installers or talk to an actual device."""
 import ast
+from contextlib import contextmanager
 import io
 import json
 from pathlib import Path
@@ -130,7 +131,7 @@ class GuideTests(unittest.TestCase):
         module=Mock(HouseArrestService=service)
         row={'present':True,'device':'A','bundle':core.GAME_PREFIX+'.OTHER','sha256':hashlib.sha256(b'original').hexdigest()}
         with tempfile.TemporaryDirectory() as folder:
-            journal=Path(folder)/'journal.json';context=Mock();context.journal=journal
+            journal=Path(folder)/'journal.json';context=core.Context(folder,manifest={});context.journal=journal
             with patch.dict('sys.modules',{'pymobiledevice3.services.house_arrest':module}), \
                  patch.object(device,'connect',return_value=connection), \
                  patch.object(device,'validate_game',new=AsyncMock()):
@@ -528,16 +529,59 @@ class GuideTests(unittest.TestCase):
         guide.read_device.assert_called_once_with('B')
 
 
+@contextmanager
+def offline_guard():
+    """Keep the source suite and frozen self-test isolated from the player's PC."""
+    import os
+    import subprocess
+    import urllib.request
+    import requests
+    import tkinter as tk
+    import device
+
+    init = tk.Tk.__init__
+    def hidden(window, *args, **kwargs):
+        init(window, *args, **kwargs)
+        window.attributes('-alpha', 0.0)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('external operation during offline self-test')
+
+    with (tempfile.TemporaryDirectory() as profile,
+          patch.dict(os.environ, {'LOCALAPPDATA': profile}),
+          patch.object(requests.sessions.Session, 'request', forbidden),
+          patch.object(urllib.request, 'urlopen', forbidden),
+          patch.object(subprocess, 'Popen', forbidden),
+          patch.object(os, 'startfile', forbidden, create=True),
+          patch.object(device, 'devices', new=AsyncMock(side_effect=forbidden)),
+          patch('pymobiledevice3.lockdown.create_using_usbmux', new=AsyncMock(side_effect=forbidden)),
+          patch.object(guided.messagebox, 'askyesno', forbidden),
+          patch.object(guided.messagebox, 'showinfo', forbidden),
+          patch.object(guided.messagebox, 'showerror', forbidden),
+          patch.object(tk.Tk, '__init__', hidden)):
+        yield
+
+
+def offline_suite():
+    import sys
+    import review_regressions
+    import update_tests
+    import repair_tests
+    load = unittest.defaultTestLoader
+    modules = (baseline, sys.modules[__name__], review_regressions, update_tests, repair_tests)
+    if not getattr(sys, 'frozen', False):
+        # Source checks also inspect the build script, guide files and source text.
+        return unittest.TestSuite(load.loadTestsFromModule(mod) for mod in modules)
+    runtime = (baseline.OfflineTests, GuideTests, update_tests.UpdateTests,
+               update_tests.UpdateChannelTests, review_regressions.ReviewRegressions,
+               repair_tests.SwitchRecoveryTests)
+    return unittest.TestSuite(load.loadTestsFromTestCase(group) for group in runtime)
+
+
 def run():
-    from review_regressions import ReviewRegressions
-    from update_tests import UpdateTests, UpdateChannelTests
-    suite=unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(baseline.OfflineTests),
-                             unittest.defaultTestLoader.loadTestsFromTestCase(GuideTests),
-                             unittest.defaultTestLoader.loadTestsFromTestCase(UpdateTests),
-                             unittest.defaultTestLoader.loadTestsFromTestCase(UpdateChannelTests),
-                             unittest.defaultTestLoader.loadTestsFromTestCase(ReviewRegressions)])
-    output=io.StringIO();result=unittest.TextTestRunner(stream=output,verbosity=2).run(suite)
-    if not result.wasSuccessful():raise RuntimeError(output.getvalue())
+    suite = offline_suite()
+    with offline_guard():
+        output=io.StringIO();result=unittest.TextTestRunner(stream=output,verbosity=2).run(suite)
+    if not result.wasSuccessful() or result.skipped:raise RuntimeError(output.getvalue())
     return {'passed':result.testsRun,'failures':0,'network_operations':0,'actual_device_operations':0,'official_installer_executions':0}
 
 

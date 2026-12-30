@@ -1,4 +1,4 @@
-Crow iOS Guided Installer 0.4.3 is GPL-3.0-or-later. See source/ for the corresponding code.
+Crow iOS Guided Installer 0.4.4 is GPL-3.0-or-later. See source/ for the corresponding code.
 The full package includes the public game IPA and expansion archive at the user's request. The update uses those files from an existing package. Their original rights remain with the original owners. No user's account, pairing or backup data is included.
 iLoader 2.4.8 is MIT licensed. Official source https://github.com/nab138/iloader/tree/v2.4.8 . The toolkit includes the official Windows x64 setup (v2.4.8) and the unmodified iLoader executable extracted from the official Windows x64 MSI (v2.4.8). Branding is retained with attribution. See sources/iLoader-PROVENANCE.json.
 Revision (iLoader 2.4.8, mecha UI, device checks, page transitions, first-launch guide and step fixes) by 王八、寒枭; original installer by 卟啉君. Original license and attribution are preserved.
