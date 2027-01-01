@@ -150,9 +150,12 @@ class UpdateTests(unittest.TestCase):
             self.assertNotIn('2.4.8',text,path.name)
         self.assertGreaterEqual(checked,2)
         # the GUI must read the version from the manifest instead of hard-coding it
-        guided_src=(here/'guided.py').read_text(encoding='utf-8')
-        self.assertNotIn('2.4.8',guided_src)
-        self.assertIn('随包 iLoader {core.current_loader_version()}',guided_src)
+        # (skip when frozen: guided.py is compiled into the executable, not on disk)
+        guided_file=here/'guided.py'
+        if guided_file.is_file():
+            guided_src=guided_file.read_text(encoding='utf-8')
+            self.assertNotIn('2.4.8',guided_src)
+            self.assertIn('随包 iLoader {core.current_loader_version()}',guided_src)
 
     def test_missing_folder_and_account_have_distinct_help(self):
         for message in ('全能签开启文件访问','文件共享没开','我的 iPad 找不到游戏文件夹'):
@@ -1498,9 +1501,10 @@ class HintAndLayoutTests(unittest.TestCase):
         # the offline guides repeat the same four causes and no longer blame iLoader only
         here = Path(guided.__file__).resolve().parent
         for name in ('使用说明.txt', '从这里开始.txt'):
-            path = here / name
-            if not path.is_file():
-                path = here.parent / 'docs' / name
+            candidates = (here / name, here.parent / name, here / 'docs' / name,
+                          here.parent / 'docs' / name)
+            path = next((p for p in candidates if p.is_file()), None)
+            self.assertIsNotNone(path, name + ' must ship with the sources')
             text = path.read_text(encoding='utf-8-sig', errors='replace')
             for cause in ('账户', '网络', 'Apple 服务'):
                 self.assertIn(cause, text, name + ' must classify the cause: ' + cause)
