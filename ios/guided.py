@@ -1,6 +1,6 @@
 """Foreground Chinese step-by-step installer. No credential collection or hidden installs.
 
-Original work: 卟啉君. Revision for iLoader 2.4.8 and UI/flow fixes: 王八、寒枭.
+Original work: 卟啉君. Revision for iLoader 2.4.9 and UI/flow fixes: 王八、寒枭.
 """
 import argparse
 import asyncio
@@ -31,7 +31,7 @@ VPN_MISSING=('没有检测到本地连接工具「猫咪」（LocalDevVPN）。�
              '请返回首页，点「只配置续签」→「电脑续签」。曾下载过的玩家可先到苹果商店的已购项目里尝试恢复。')
 CREATOR_PAGE='https://space.bilibili.com/226055035'
 CREATOR_SUPPORT=(
-    '原创 卟啉君制作 · 本修订版由 王八、寒枭 修改（更新 iLoader 至 2.4.8、优化界面并修正步骤问题）\n'
+    f'原创 卟啉君制作 · 本修订版由 王八、寒枭 修改（更新 iLoader 至 {core.current_loader_version()}、优化界面并修正步骤问题）\n'
     'B 站个人空间：' + CREATOR_PAGE + '\n\n'
     '如果教程帮到了你，欢迎点赞、投币、关注。主页如有「充电」入口，也可以自愿打赏支持原创作者。\n'
     '安装器和教程免费使用。现在打开个人空间吗？'
@@ -286,6 +286,7 @@ class Guide:
         root.report_callback_exception=lambda kind,error,tb:self.error(kind.__name__,str(error) if isinstance(error,core.SetupError) else None,self.stage)
         self._fx_window=None;self._fx_canvas=None
         self._fx_ready=False
+        self._fx_click_through=False
         self._in_screen=False
         self._transition_active=False
         self._trans_token=0
@@ -498,7 +499,9 @@ class Guide:
                 self.events.put(('done',(result,done,context)))
             except Exception as exc:
                 if self.stage=='resources':self.session.game_closed_confirmed=False
-                text=str(exc) if isinstance(exc,core.SetupError) else None
+                if isinstance(exc,core.SetupError):text=str(exc)
+                elif isinstance(exc,FileNotFoundError):text='找不到文件：'+str(exc)[:300]
+                else:text=None
                 self.events.put(('error',(type(exc).__name__,text,self.stage)))
         core.start_worker(work)
 
@@ -606,7 +609,7 @@ class Guide:
                            anchor='w',fill='#6fd7ea',font=(Y,9))
         # right side: chips + credits + links
         rx=W-18
-        for text,color in (('v'+core.VERSION,'#7e95ab'),('iLoader '+core.current_loader_version(),CYAN),('修订版 r13',ORANGE_HOT)):
+        for text,color in (('v'+core.VERSION,'#7e95ab'),('iLoader '+core.current_loader_version(),CYAN),('修订版 r15',ORANGE_HOT)):
             tid=canvas.create_text(rx-10,19,text=text,anchor='e',fill=color,font=(L,9,'bold'))
             bb=canvas.bbox(tid);left=bb[0]-10
             poly=canvas.create_polygon(self._chamfer(left,10,rx,29,4),fill='#16283a',outline=color,width=1)
@@ -732,7 +735,11 @@ class Guide:
                     and self.root.state()=='normal' and self.root.winfo_viewable())
         except tk.TclError:return
         if active and not self._device_probe_running:self._start_device_probe()
-        try:self._device_tick_after=self.root.after(1800 if active else 1400,self._device_tick)
+        connected=isinstance(getattr(self,'device_state',None),dict) and self.device_state.get('state')=='connected'
+        # A connected phone no longer needs a lockdown round-trip every two seconds;
+        # slower polling keeps the window responsive while charging on USB.
+        delay=6000 if connected else (1800 if active else 1400)
+        try:self._device_tick_after=self.root.after(delay,self._device_tick)
         except tk.TclError:pass
 
     async def _probe_device_async(self,selected=''):
@@ -1022,8 +1029,39 @@ class Guide:
             self.root.bind('<Configure>',lambda e:self._sync_fx(),add='+')
             self.root.bind('<Unmap>',lambda e:self._hide_fx(),add='+')
             self.root.bind('<Map>',lambda e:self.root.after(30,self._sync_fx),add='+')
+            self._make_fx_click_through()
         except tk.TclError:
-            self._fx_window=None;self._fx_canvas=None
+            self._fx_window=None;self._fx_canvas=None;self._fx_click_through=False
+
+    def _make_fx_click_through(self):
+        """Make the HUD ripple overlay transparent to the mouse.
+
+        `-disabled` alone is not enough: while ripple pixels are drawn over the button
+        that was just clicked, a quick second click could land on the overlay and be
+        swallowed. WS_EX_TRANSPARENT (with WS_EX_LAYERED) lets every click pass through.
+        """
+        self._fx_click_through=False
+        if os.name!='nt' or not getattr(self,'_fx_window',None):return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32=ctypes.windll.user32
+            hwnd=user32.GetParent(self._fx_window.winfo_id()) or self._fx_window.winfo_id()
+            GWL_EXSTYLE=-20
+            WS_EX_TRANSPARENT=0x00000020;WS_EX_TOOLWINDOW=0x00000080
+            WS_EX_LAYERED=0x00080000;WS_EX_NOACTIVATE=0x08000000
+            get=user32.GetWindowLongPtrW;get.restype=ctypes.c_ssize_t;get.argtypes=[wintypes.HWND,ctypes.c_int]
+            put=user32.SetWindowLongPtrW;put.restype=ctypes.c_ssize_t;put.argtypes=[wintypes.HWND,ctypes.c_int,ctypes.c_ssize_t]
+            targets={hwnd}
+            parent=user32.GetParent(hwnd)
+            if parent:targets.add(parent)
+            for handle in targets:
+                style=get(handle,GWL_EXSTYLE)
+                put(handle,GWL_EXSTYLE,style|WS_EX_TRANSPARENT|WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE)
+                user32.SetWindowPos(handle,0,0,0,0,0,0x0001|0x0002|0x0004|0x0010|0x0020)
+            self._fx_click_through=True
+        except Exception:
+            self._fx_click_through=False
 
     def _sync_fx(self):
         if not self._fx_window:return
@@ -1064,6 +1102,7 @@ class Guide:
     def _spawn_ripple(self,x,y):
         canvas=self._fx_canvas
         if canvas is None:return
+        self._sync_fx()
         self._bring_fx_front()
         try:
             def diamond(rx,ry):
@@ -1103,6 +1142,7 @@ class Guide:
                     if i<frames-1:canvas.after(16,lambda:step(i+1))
                     else:
                         for item in (ring_orange,ring_cyan,dot,*ticks):canvas.delete(item)
+                        if not getattr(self,'_fx_click_through',False):self._hide_fx()
                 except tk.TclError:pass
             step(0)
         except tk.TclError:pass
@@ -1678,10 +1718,15 @@ class Guide:
     def confirm_device(self):
         game=''
         overview=getattr(self,'device_state',None)
+        # A refresh running in the background must never swallow this click: drop the
+        # stale probe and confirm with the profile that is already on screen.
+        if getattr(self,'_device_probe_running',False) or getattr(self,'_device_probe_pending',False):
+            self._device_probe_pending=False
+            self._device_probe_seq=getattr(self,'_device_probe_seq',0)+1
+            self._device_probe_running=False
+            self._device_probe_active=0
         if isinstance(overview,dict):
-            if getattr(self,'_device_probe_running',False) and getattr(self,'_device_probe_active',0)==getattr(self,'_device_probe_seq',-1):
-                raise core.SetupError('正在重新检测设备。请等检测完成后再继续。')
-            if (overview.get('state')!='connected' or getattr(self,'_device_probe_pending',False)
+            if (overview.get('state')!='connected'
                     or getattr(self,'_profile_serial',self.session.serial)!=self.session.serial):
                 raise core.SetupError('请连接、解锁并信任所选设备，再点「重新检测设备」确认。')
         if isinstance(overview,dict):
@@ -3324,7 +3369,7 @@ class FirstRunIntro:
         text.tag_configure('tag', font=(Y, 9, 'bold'), foreground=ORANGE_HOT)
         lines = [
             ('欢迎使用 CROW 安装助手（乌鸦服 iPhone / iPad 安装向导）', 'h1'),
-            ('原创：卟啉君    修改者：王八、寒枭    随包 iLoader 2.4.8', 'credit'),
+            (f'原创：卟啉君    修改者：王八、寒枭    随包 iLoader {core.current_loader_version()}', 'credit'),
             ('这份介绍只在第一次启动时出现。请花 1 分钟看完下面的关键提醒，倒计时结束后点右下角按钮即可进入主页面。', 'body'),
             ('一、首页左上角会自动识别你的手机', 'h2'),
             ('· 用能传数据的数据线连接 iPhone / iPad，解锁并停在主屏幕；弹出「信任此电脑」时点信任并输入锁屏密码。', 'body'),
@@ -3333,7 +3378,7 @@ class FirstRunIntro:
             ('二、第一次安装游戏：走橙色卡片 01', 'h2'),
             ('① 点首页橙色大卡片 01「用 iLoader 安装游戏」，向导会先校验随包游戏和工具，再检查电脑组件。', 'body'),
             ('② 第 2 步「连接设备」会自动做设备体检：系统 ≥ iOS/iPadOS 13.0、内存 ≥ 3 GB、可用储存 ≥ 8.6 GB（建议 12 GB）、电量 ≥ 20%。', 'body'),
-            ('③ 按屏幕 6 步提示走：连接设备 → 在随包 iLoader 2.4.8 里亲自登录 Apple 账户并导入游戏 → 首次打开游戏 → 导入 24 项离线资源。', 'body'),
+            (f'③ 按屏幕 6 步提示走：连接设备 → 在随包 iLoader {core.current_loader_version()} 里亲自登录 Apple 账户并导入游戏 → 首次打开游戏 → 导入 24 项离线资源。', 'body'),
             ('④ 已经用全能签装好游戏、只想补资源：点卡片 02「已用全能签安装，只导入资源」，不需要登录 iLoader。', 'body'),
             ('三、续签与账号保护', 'h2'),
             ('· 游戏能玩后，点卡片 03「只配置续签」按提示续签；免费签名通常 7 天，到期前完成续签。', 'body'),

@@ -49,10 +49,30 @@ def explain_error(kind: str, stage: str) -> dict[str, str]:
         )
 
     if k == "filenotfounderror":
+        if s in {"device", "resources", "sign_game", "sidestore"}:
+            return _make(
+                "缺少本机文件",
+                "向导在本机找不到这一步需要的文件，具体路径见下方错误信息。",
+                "请确认安装目录完整：不要移动或删除 game-files 里的游戏包、资源包和 tools 里的工具，再重新检查。",
+            )
         return _make(
             "缺少安装文件",
             "安装或签名所需的文件没有找到。",
             "请重新完整解压原始安装包，并保留当前错误代号。",
+        )
+
+    if k == "appnotinstallederror":
+        return _make(
+            "手机上还没有这个游戏",
+            "设备报告这个应用标识对应的游戏尚未装好，或系统还没有建立它的文件目录。",
+            "请确认 iLoader 已显示安装成功；在手机上打开游戏一次并划掉，回到向导点「重新检测设备」再试。",
+        )
+
+    if k in {"afcfilenotfounderror", "afcexception"}:
+        return _make(
+            "手机上的文件读取失败",
+            "向导在游戏的文件目录里找不到需要的文件，或这个目录还没建立。",
+            "请保持手机解锁并信任电脑；确认游戏已安装、至少打开过一次，再重试当前步骤。",
         )
 
     if k == "cancelled":

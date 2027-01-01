@@ -3,6 +3,7 @@ import asyncio
 from contextlib import asynccontextmanager, contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -108,12 +109,127 @@ class UpdateTests(unittest.TestCase):
 
     def test_manifest_and_instructions_agree(self):
         manifest=core.load_manifest()
-        self.assertEqual((core.VERSION,core.LOADER_VERSION),('0.4.4','2.4.8'))
+        self.assertEqual((core.VERSION,core.LOADER_VERSION),('0.4.4','2.4.9'))
         self.assertTrue(onboarding.compatible(sample(),manifest))
         self.assertEqual(manifest['compatible']['name'],core.GAME_IPA)
         for key in ('iloader','iloader_runtime'):
             self.assertEqual(manifest['tools'][key]['version'],core.LOADER_VERSION)
         self.assertEqual(len(manifest['expansion_files']),24)
+
+    def test_iloader_pins_match_provenance_and_docs(self):
+        """Manifest pins, provenance record and shipped docs must name the same iLoader."""
+        here=Path(__file__).resolve().parent
+        manifest=core.load_manifest();tools=manifest['tools']
+        self.assertEqual(core.current_loader_version(),core.LOADER_VERSION)
+        self.assertEqual((tools['iloader']['version'],tools['iloader_runtime']['version']),
+                         (core.LOADER_VERSION,core.LOADER_VERSION))
+        for key in ('iloader','iloader_runtime'):
+            self.assertRegex(tools[key]['sha256'],r'^[0-9a-f]{64}$')
+            self.assertGreater(tools[key]['bytes'],0)
+        self.assertIn('/v'+core.LOADER_VERSION+'/',tools['iloader']['url'])
+        self.assertIn('/v'+core.LOADER_VERSION+'/',tools['iloader_runtime']['extracted_from']['url'])
+        prov=here/'iLoader-PROVENANCE.json'
+        if not prov.is_file():prov=here.parent/'sources'/'iLoader-PROVENANCE.json'
+        self.assertTrue(prov.is_file(),'iLoader provenance record must ship')
+        record=json.loads(prov.read_text(encoding='utf-8'))
+        self.assertEqual(record['version'],core.LOADER_VERSION)
+        self.assertEqual((record['setup']['bytes'],record['setup']['sha256']),
+                         (tools['iloader']['bytes'],tools['iloader']['sha256']))
+        self.assertEqual((record['runtime']['bytes'],record['runtime']['sha256']),
+                         (tools['iloader_runtime']['bytes'],tools['iloader_runtime']['sha256']))
+        self.assertEqual((record['runtime']['msi_bytes'],record['runtime']['msi_sha256']),
+                         (tools['iloader_runtime']['extracted_from']['bytes'],
+                          tools['iloader_runtime']['extracted_from']['sha256']))
+        docs=[here/'THIRD_PARTY_NOTICES.txt',here/'从这里开始.txt',here/'使用说明.txt',
+              here.parent/'docs'/'从这里开始.txt',here.parent/'使用说明.txt']
+        checked=0
+        for path in docs:
+            if not path.is_file():continue
+            checked+=1
+            text=path.read_text(encoding='utf-8-sig',errors='replace')
+            self.assertIn(core.LOADER_VERSION,text,path.name)
+            self.assertNotIn('2.4.8',text,path.name)
+        self.assertGreaterEqual(checked,2)
+        # the GUI must read the version from the manifest instead of hard-coding it
+        # (skip when frozen: guided.py is compiled into the executable, not on disk)
+        guided_file=here/'guided.py'
+        if guided_file.is_file():
+            guided_src=guided_file.read_text(encoding='utf-8')
+            self.assertNotIn('2.4.8',guided_src)
+            self.assertIn('随包 iLoader {core.current_loader_version()}',guided_src)
+
+    def test_digest_cache_reuses_hash_and_rejects_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);path=root/'payload.bin'
+            path.write_bytes(b'A'*4096)
+            descriptor={'name':'payload.bin','bytes':path.stat().st_size,
+                        'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
+            context=core.Context(root,manifest={})
+            calls=[];original=core.Context._hash_stream
+            def counting(self,p,label,total):
+                calls.append(str(p));return original(self,p,label,total)
+            core.clear_digest_cache()
+            try:
+                with patch.object(core.Context,'_hash_stream',counting):
+                    for _ in range(3):
+                        self.assertEqual(context.verify(descriptor),path)
+                    self.assertEqual(len(calls),1,'unchanged file must be hashed only once')
+                    path.write_bytes(b'B'*4096)
+                    stat=path.stat();os.utime(path,ns=(stat.st_atime_ns,stat.st_mtime_ns+1_000_000))
+                    with self.assertRaisesRegex(core.SetupError,'SHA-256'):
+                        context.verify(descriptor)
+                    self.assertEqual(len(calls),2,'changed file must be hashed again')
+            finally:
+                core.clear_digest_cache()
+
+    def test_click_feedback_overlay_never_blocks_the_mouse(self):
+        root=tk.Tk()
+        try:
+            app=guided.Guide(root,auto_probe=False,show_first_run=False,auto_update=False)
+            overlay=getattr(app,'_fx_window',None)
+            if os.name!='nt':return
+            self.assertIsNotNone(overlay)
+            self.assertTrue(overlay.wm_attributes('-disabled'))
+            self.assertTrue(getattr(app,'_fx_click_through',False),
+                            'ripple overlay must carry WS_EX_TRANSPARENT')
+            import ctypes
+            from ctypes import wintypes
+            user32=ctypes.windll.user32
+            get=user32.GetWindowLongPtrW;get.restype=ctypes.c_ssize_t;get.argtypes=[wintypes.HWND,ctypes.c_int]
+            hwnd=user32.GetParent(overlay.winfo_id()) or overlay.winfo_id()
+            self.assertTrue(get(hwnd,-20)&0x00000020)
+            root.update_idletasks();root.update()
+            app._spawn_ripple(20,20)
+            end=time.time()+0.7
+            while time.time()<end:
+                root.update();time.sleep(0.01)
+            self.assertEqual(app._fx_canvas.find_all(),())
+        finally:
+            try:root.destroy()
+            except Exception:pass
+
+    def test_device_file_errors_get_actionable_messages(self):
+        self.assertEqual(guided.explain_error('FileNotFoundError','sign_game')['title'],'缺少本机文件')
+        self.assertEqual(guided.explain_error('FileNotFoundError','files')['title'],'缺少安装文件')
+        self.assertIn('iLoader',guided.explain_error('AppNotInstalledError','device')['action'])
+        self.assertIn('打开',guided.explain_error('AfcFileNotFoundError','resources')['action'])
+
+    def test_device_tick_polls_slower_while_connected(self):
+        root=tk.Tk()
+        self.addCleanup(root.destroy)
+        app=guided.Guide(root,auto_probe=False,show_first_run=False,auto_update=False)
+        app._auto_probe_enabled=True;app._device_probe_running=True
+        app.stage='intro';app.busy=False;app._transition_active=False;app._account_dialog_open=False
+        delays=[]
+        with patch.object(app.root,'after',side_effect=lambda d,cb=None:delays.append(d) or 'id'), \
+             patch.object(app.root,'winfo_exists',return_value=True), \
+             patch.object(app.root,'winfo_viewable',return_value=True), \
+             patch.object(app.root,'state',return_value='normal'):
+            app.device_state={'state':'connected'}
+            app._device_tick()
+            app.device_state={'state':'none'}
+            app._device_tick()
+        self.assertEqual(delays[:2],[6000,1800])
 
     def test_missing_folder_and_account_have_distinct_help(self):
         for message in ('全能签开启文件访问','文件共享没开','我的 iPad 找不到游戏文件夹'):
@@ -1285,8 +1401,16 @@ class WizardGuardTests(unittest.TestCase):
             self.assertEqual(len(jobs), 1)
             collect()
             self.assertEqual(len(jobs), 1)
-            with self.assertRaises(core.SetupError):
-                app.confirm_device()
+            # confirming while a refresh is still queued must not be refused: the click
+            # cancels the stale probe and uses the profile already shown on screen
+            app.confirm_device()
+            sign.assert_called_once()
+            sign.reset_mock()
+            self.assertFalse(app._device_probe_running)
+            self.assertFalse(app._device_probe_pending)
+            jobs.clear()  # the discarded probe never delivers a used answer
+            # a refresh that reports the phone removed stops the next confirm
+            app.device_window.refresh()
             collect()
             self.assertEqual(app.device_state['state'], 'missing')
             self.assertIsNone(app.snapshot['overview'])
@@ -1459,9 +1583,10 @@ class HintAndLayoutTests(unittest.TestCase):
         # the offline guides repeat the same four causes and no longer blame iLoader only
         here = Path(guided.__file__).resolve().parent
         for name in ('使用说明.txt', '从这里开始.txt'):
-            path = here / name
-            if not path.is_file():
-                path = here.parent / 'docs' / name
+            candidates = (here / name, here.parent / name, here / 'docs' / name,
+                          here.parent / 'docs' / name)
+            path = next((p for p in candidates if p.is_file()), None)
+            self.assertIsNotNone(path, name + ' must ship with the sources')
             text = path.read_text(encoding='utf-8-sig', errors='replace')
             for cause in ('账户', '网络', 'Apple 服务'):
                 self.assertIn(cause, text, name + ' must classify the cause: ' + cause)
@@ -1905,8 +2030,8 @@ def check_transition():
 
         # every real page title must fit the cut-in banner at the smallest supported width
         titles=('怎么给原游戏续签？','还差一个电脑组件，可从完整版安装','2 / 6  用数据线连接并解锁 iPhone 或 iPad',
-                '选你自己的设备','已找到：iPhone（iOS/iPadOS 18.2）','电脑续签  /  用 iLoader 2.4.8 覆盖安装',
-                '3 / 6  在 iLoader 2.4.8 中安装游戏','已核对原应用和账号文件','4 / 6  现在在设备上打开游戏一次，再划掉它',
+                '选你自己的设备','已找到：iPhone（iOS/iPadOS 18.2）',f'电脑续签  /  用 iLoader {core.current_loader_version()} 覆盖安装',
+                f'3 / 6  在 iLoader {core.current_loader_version()} 中安装游戏','已核对原应用和账号文件','4 / 6  现在在设备上打开游戏一次，再划掉它',
                 '5 / 6  正在准备导入资源','6 / 6  资源已导入，现在到设备上进游戏','全能签安装路径：资源导入已完成',
                 '本次游戏安装已完成','续签 1 / 6  覆盖修复 SideStore','续签 1 / 6  安装随包的 SideStore',
                 '续签 2 / 6  自动准备远程配对文件','续签 3 / 6  连接已装好的「猫咪」（LocalDevVPN）',
