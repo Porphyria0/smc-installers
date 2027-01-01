@@ -149,6 +149,16 @@ def atomic_json(path, value):
             temp.unlink()
 
 
+# In-process SHA-256 cache keyed by resolved path, size and mtime. Any change on disk
+# misses the cache and the file is read and hashed again from scratch.
+_DIGEST_CACHE = {}
+_DIGEST_CACHE_LIMIT = 32
+
+
+def clear_digest_cache():
+    _DIGEST_CACHE.clear()
+
+
 class Context:
     def __init__(self, directory, emit=None, manifest=None):
         self.directory = Path(directory).resolve()
@@ -170,10 +180,8 @@ class Context:
         data.update(changes, program_version=VERSION, updated_at=time.strftime('%Y-%m-%dT%H:%M:%S%z'))
         atomic_json(self.journal, data)
 
-    def hash_file(self, path, label='校验文件'):
-        path = Path(path)
+    def _hash_stream(self, path, label, total):
         digest = hashlib.sha256()
-        total = path.stat().st_size
         done = 0
         last = 0
         with path.open('rb') as stream:
@@ -185,6 +193,24 @@ class Context:
                     self.emit(f'{label}：{path.name} {done / 1024**2:.0f}/{total / 1024**2:.0f} MB', done / max(1, total))
                     last = time.monotonic()
         return digest.hexdigest()
+
+    def hash_file(self, path, label='校验文件'):
+        # The 3.9 GB game IPA and 3.4 GB resource archive are verified in several steps
+        # (start, launch iLoader, import resources). Reuse the digest while the file on
+        # disk is unchanged (same path, size and mtime) so steps do not freeze on hashing.
+        path = Path(path)
+        before = path.stat()
+        key = (str(path.resolve()), before.st_size, before.st_mtime_ns)
+        cached = _DIGEST_CACHE.get(key)
+        if cached is not None:
+            return cached
+        value = self._hash_stream(path, label, before.st_size)
+        after = path.stat()
+        if (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns):
+            if len(_DIGEST_CACHE) >= _DIGEST_CACHE_LIMIT:
+                _DIGEST_CACHE.clear()
+            _DIGEST_CACHE[key] = value
+        return value
 
     def verify(self, descriptor, path=None):
         path = Path(path or self.directory / descriptor['name'])

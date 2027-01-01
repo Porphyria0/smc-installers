@@ -286,6 +286,7 @@ class Guide:
         root.report_callback_exception=lambda kind,error,tb:self.error(kind.__name__,str(error) if isinstance(error,core.SetupError) else None,self.stage)
         self._fx_window=None;self._fx_canvas=None
         self._fx_ready=False
+        self._fx_click_through=False
         self._in_screen=False
         self._transition_active=False
         self._trans_token=0
@@ -498,7 +499,9 @@ class Guide:
                 self.events.put(('done',(result,done,context)))
             except Exception as exc:
                 if self.stage=='resources':self.session.game_closed_confirmed=False
-                text=str(exc) if isinstance(exc,core.SetupError) else None
+                if isinstance(exc,core.SetupError):text=str(exc)
+                elif isinstance(exc,FileNotFoundError):text='找不到文件：'+str(exc)[:300]
+                else:text=None
                 self.events.put(('error',(type(exc).__name__,text,self.stage)))
         core.start_worker(work)
 
@@ -606,7 +609,7 @@ class Guide:
                            anchor='w',fill='#6fd7ea',font=(Y,9))
         # right side: chips + credits + links
         rx=W-18
-        for text,color in (('v'+core.VERSION,'#7e95ab'),('iLoader '+core.current_loader_version(),CYAN),('修订版 r14',ORANGE_HOT)):
+        for text,color in (('v'+core.VERSION,'#7e95ab'),('iLoader '+core.current_loader_version(),CYAN),('修订版 r15',ORANGE_HOT)):
             tid=canvas.create_text(rx-10,19,text=text,anchor='e',fill=color,font=(L,9,'bold'))
             bb=canvas.bbox(tid);left=bb[0]-10
             poly=canvas.create_polygon(self._chamfer(left,10,rx,29,4),fill='#16283a',outline=color,width=1)
@@ -732,7 +735,11 @@ class Guide:
                     and self.root.state()=='normal' and self.root.winfo_viewable())
         except tk.TclError:return
         if active and not self._device_probe_running:self._start_device_probe()
-        try:self._device_tick_after=self.root.after(1800 if active else 1400,self._device_tick)
+        connected=isinstance(getattr(self,'device_state',None),dict) and self.device_state.get('state')=='connected'
+        # A connected phone no longer needs a lockdown round-trip every two seconds;
+        # slower polling keeps the window responsive while charging on USB.
+        delay=6000 if connected else (1800 if active else 1400)
+        try:self._device_tick_after=self.root.after(delay,self._device_tick)
         except tk.TclError:pass
 
     async def _probe_device_async(self,selected=''):
@@ -1022,8 +1029,39 @@ class Guide:
             self.root.bind('<Configure>',lambda e:self._sync_fx(),add='+')
             self.root.bind('<Unmap>',lambda e:self._hide_fx(),add='+')
             self.root.bind('<Map>',lambda e:self.root.after(30,self._sync_fx),add='+')
+            self._make_fx_click_through()
         except tk.TclError:
-            self._fx_window=None;self._fx_canvas=None
+            self._fx_window=None;self._fx_canvas=None;self._fx_click_through=False
+
+    def _make_fx_click_through(self):
+        """Make the HUD ripple overlay transparent to the mouse.
+
+        `-disabled` alone is not enough: while ripple pixels are drawn over the button
+        that was just clicked, a quick second click could land on the overlay and be
+        swallowed. WS_EX_TRANSPARENT (with WS_EX_LAYERED) lets every click pass through.
+        """
+        self._fx_click_through=False
+        if os.name!='nt' or not getattr(self,'_fx_window',None):return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32=ctypes.windll.user32
+            hwnd=user32.GetParent(self._fx_window.winfo_id()) or self._fx_window.winfo_id()
+            GWL_EXSTYLE=-20
+            WS_EX_TRANSPARENT=0x00000020;WS_EX_TOOLWINDOW=0x00000080
+            WS_EX_LAYERED=0x00080000;WS_EX_NOACTIVATE=0x08000000
+            get=user32.GetWindowLongPtrW;get.restype=ctypes.c_ssize_t;get.argtypes=[wintypes.HWND,ctypes.c_int]
+            put=user32.SetWindowLongPtrW;put.restype=ctypes.c_ssize_t;put.argtypes=[wintypes.HWND,ctypes.c_int,ctypes.c_ssize_t]
+            targets={hwnd}
+            parent=user32.GetParent(hwnd)
+            if parent:targets.add(parent)
+            for handle in targets:
+                style=get(handle,GWL_EXSTYLE)
+                put(handle,GWL_EXSTYLE,style|WS_EX_TRANSPARENT|WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE)
+                user32.SetWindowPos(handle,0,0,0,0,0,0x0001|0x0002|0x0004|0x0010|0x0020)
+            self._fx_click_through=True
+        except Exception:
+            self._fx_click_through=False
 
     def _sync_fx(self):
         if not self._fx_window:return
@@ -1064,6 +1102,7 @@ class Guide:
     def _spawn_ripple(self,x,y):
         canvas=self._fx_canvas
         if canvas is None:return
+        self._sync_fx()
         self._bring_fx_front()
         try:
             def diamond(rx,ry):
@@ -1103,6 +1142,7 @@ class Guide:
                     if i<frames-1:canvas.after(16,lambda:step(i+1))
                     else:
                         for item in (ring_orange,ring_cyan,dot,*ticks):canvas.delete(item)
+                        if not getattr(self,'_fx_click_through',False):self._hide_fx()
                 except tk.TclError:pass
             step(0)
         except tk.TclError:pass
@@ -1678,10 +1718,15 @@ class Guide:
     def confirm_device(self):
         game=''
         overview=getattr(self,'device_state',None)
+        # A refresh running in the background must never swallow this click: drop the
+        # stale probe and confirm with the profile that is already on screen.
+        if getattr(self,'_device_probe_running',False) or getattr(self,'_device_probe_pending',False):
+            self._device_probe_pending=False
+            self._device_probe_seq=getattr(self,'_device_probe_seq',0)+1
+            self._device_probe_running=False
+            self._device_probe_active=0
         if isinstance(overview,dict):
-            if getattr(self,'_device_probe_running',False) and getattr(self,'_device_probe_active',0)==getattr(self,'_device_probe_seq',-1):
-                raise core.SetupError('正在重新检测设备。请等检测完成后再继续。')
-            if (overview.get('state')!='connected' or getattr(self,'_device_probe_pending',False)
+            if (overview.get('state')!='connected'
                     or getattr(self,'_profile_serial',self.session.serial)!=self.session.serial):
                 raise core.SetupError('请连接、解锁并信任所选设备，再点「重新检测设备」确认。')
         if isinstance(overview,dict):

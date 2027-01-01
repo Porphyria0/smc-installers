@@ -27,7 +27,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -B guided.py
 ```
 
-0.4.4 的源码测试共 174 项。源码测试还检查打包配置和界面，冻结程序自检只运行适用于成品的用例。遇到 `ModuleNotFoundError` 时，先确认安装依赖和运行测试用的是同一个虚拟环境。需要定位失败用例时，在 `ios` 目录执行以下命令。
+0.4.4 的源码测试共 178 项。源码测试还检查打包配置和界面，冻结程序自检只运行适用于成品的用例。遇到 `ModuleNotFoundError` 时，先确认安装依赖和运行测试用的是同一个虚拟环境。需要定位失败用例时，在 `ios` 目录执行以下命令。
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m unittest tests guide_tests review_regressions update_tests repair_tests

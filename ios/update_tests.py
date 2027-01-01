@@ -3,6 +3,7 @@ import asyncio
 from contextlib import asynccontextmanager, contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -156,6 +157,79 @@ class UpdateTests(unittest.TestCase):
             guided_src=guided_file.read_text(encoding='utf-8')
             self.assertNotIn('2.4.8',guided_src)
             self.assertIn('随包 iLoader {core.current_loader_version()}',guided_src)
+
+    def test_digest_cache_reuses_hash_and_rejects_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);path=root/'payload.bin'
+            path.write_bytes(b'A'*4096)
+            descriptor={'name':'payload.bin','bytes':path.stat().st_size,
+                        'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
+            context=core.Context(root,manifest={})
+            calls=[];original=core.Context._hash_stream
+            def counting(self,p,label,total):
+                calls.append(str(p));return original(self,p,label,total)
+            core.clear_digest_cache()
+            try:
+                with patch.object(core.Context,'_hash_stream',counting):
+                    for _ in range(3):
+                        self.assertEqual(context.verify(descriptor),path)
+                    self.assertEqual(len(calls),1,'unchanged file must be hashed only once')
+                    path.write_bytes(b'B'*4096)
+                    stat=path.stat();os.utime(path,ns=(stat.st_atime_ns,stat.st_mtime_ns+1_000_000))
+                    with self.assertRaisesRegex(core.SetupError,'SHA-256'):
+                        context.verify(descriptor)
+                    self.assertEqual(len(calls),2,'changed file must be hashed again')
+            finally:
+                core.clear_digest_cache()
+
+    def test_click_feedback_overlay_never_blocks_the_mouse(self):
+        root=tk.Tk()
+        try:
+            app=guided.Guide(root,auto_probe=False,show_first_run=False,auto_update=False)
+            overlay=getattr(app,'_fx_window',None)
+            if os.name!='nt':return
+            self.assertIsNotNone(overlay)
+            self.assertTrue(overlay.wm_attributes('-disabled'))
+            self.assertTrue(getattr(app,'_fx_click_through',False),
+                            'ripple overlay must carry WS_EX_TRANSPARENT')
+            import ctypes
+            from ctypes import wintypes
+            user32=ctypes.windll.user32
+            get=user32.GetWindowLongPtrW;get.restype=ctypes.c_ssize_t;get.argtypes=[wintypes.HWND,ctypes.c_int]
+            hwnd=user32.GetParent(overlay.winfo_id()) or overlay.winfo_id()
+            self.assertTrue(get(hwnd,-20)&0x00000020)
+            root.update_idletasks();root.update()
+            app._spawn_ripple(20,20)
+            end=time.time()+0.7
+            while time.time()<end:
+                root.update();time.sleep(0.01)
+            self.assertEqual(app._fx_canvas.find_all(),())
+        finally:
+            try:root.destroy()
+            except Exception:pass
+
+    def test_device_file_errors_get_actionable_messages(self):
+        self.assertEqual(guided.explain_error('FileNotFoundError','sign_game')['title'],'缺少本机文件')
+        self.assertEqual(guided.explain_error('FileNotFoundError','files')['title'],'缺少安装文件')
+        self.assertIn('iLoader',guided.explain_error('AppNotInstalledError','device')['action'])
+        self.assertIn('打开',guided.explain_error('AfcFileNotFoundError','resources')['action'])
+
+    def test_device_tick_polls_slower_while_connected(self):
+        root=tk.Tk()
+        self.addCleanup(root.destroy)
+        app=guided.Guide(root,auto_probe=False,show_first_run=False,auto_update=False)
+        app._auto_probe_enabled=True;app._device_probe_running=True
+        app.stage='intro';app.busy=False;app._transition_active=False;app._account_dialog_open=False
+        delays=[]
+        with patch.object(app.root,'after',side_effect=lambda d,cb=None:delays.append(d) or 'id'), \
+             patch.object(app.root,'winfo_exists',return_value=True), \
+             patch.object(app.root,'winfo_viewable',return_value=True), \
+             patch.object(app.root,'state',return_value='normal'):
+            app.device_state={'state':'connected'}
+            app._device_tick()
+            app.device_state={'state':'none'}
+            app._device_tick()
+        self.assertEqual(delays[:2],[6000,1800])
 
     def test_missing_folder_and_account_have_distinct_help(self):
         for message in ('全能签开启文件访问','文件共享没开','我的 iPad 找不到游戏文件夹'):
@@ -1327,8 +1401,16 @@ class WizardGuardTests(unittest.TestCase):
             self.assertEqual(len(jobs), 1)
             collect()
             self.assertEqual(len(jobs), 1)
-            with self.assertRaises(core.SetupError):
-                app.confirm_device()
+            # confirming while a refresh is still queued must not be refused: the click
+            # cancels the stale probe and uses the profile already shown on screen
+            app.confirm_device()
+            sign.assert_called_once()
+            sign.reset_mock()
+            self.assertFalse(app._device_probe_running)
+            self.assertFalse(app._device_probe_pending)
+            jobs.clear()  # the discarded probe never delivers a used answer
+            # a refresh that reports the phone removed stops the next confirm
+            app.device_window.refresh()
             collect()
             self.assertEqual(app.device_state['state'], 'missing')
             self.assertIsNone(app.snapshot['overview'])
