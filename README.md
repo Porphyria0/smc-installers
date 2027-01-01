@@ -4,7 +4,7 @@
 
 | 项目 | 当前基线 | 从哪里开始 |
 | --- | --- | --- |
-| [iPhone 与 iPad 安装向导](ios/) | 0.4.4，配套 iLoader 2.4.8 | [界面与按钮](ios/guided.py)、[新手说明](ios/onboarding.py)、[错误诊断](ios/diagnostics.py)、[设备操作](ios/device.py) |
+| [iPhone 与 iPad 安装向导](ios/) | 0.4.4，配套 iLoader 2.4.9 | [界面与按钮](ios/guided.py)、[新手说明](ios/onboarding.py)、[错误诊断](ios/diagnostics.py)、[设备操作](ios/device.py) |
 | [安装中心](center/) | 0.1.2 | [窗口和下载入口](center/Program.cs)、[安装包识别、解压和账号备份](center/HubCore.cs)、[版本清单示例](center/versions.example.json) |
 
 玩家请从[下载汇总](https://pd.qq.com/s/7sowhwjzks)获取发布包。首次安装选 0.4.4 完整包。已有 0.4.0 至 0.4.3 完整解压目录的玩家可用 0.4.4 小更新。解压到新文件夹，在向导首页点「选择游戏目录」，选择旧版根目录或其中的 `game-files`。请保留旧目录中的 `platform-installers`。
@@ -27,7 +27,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -B guided.py
 ```
 
-0.4.4 的源码测试共 173 项。源码测试还检查打包配置和界面，冻结程序自检只运行适用于成品的用例。遇到 `ModuleNotFoundError` 时，先确认安装依赖和运行测试用的是同一个虚拟环境。需要定位失败用例时，在 `ios` 目录执行以下命令。
+0.4.4 的源码测试共 174 项。源码测试还检查打包配置和界面，冻结程序自检只运行适用于成品的用例。遇到 `ModuleNotFoundError` 时，先确认安装依赖和运行测试用的是同一个虚拟环境。需要定位失败用例时，在 `ios` 目录执行以下命令。
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m unittest tests guide_tests review_regressions update_tests repair_tests

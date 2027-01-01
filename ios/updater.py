@@ -33,7 +33,7 @@ class UpdateError(core.SetupError):
 
 
 def parse_version(value):
-    """Turn 'v2.4.8' / '2.4.8' / '0.4.3-rc1' into a comparable tuple."""
+    """Turn 'v2.4.9' / '2.4.9' / '0.4.3-rc1' into a comparable tuple."""
     text = str(value or '').strip().lstrip('vV')
     parts = []
     for chunk in re.split(r'[.+\-_]', text):
